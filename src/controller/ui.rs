@@ -1,19 +1,18 @@
 //! Настройки, меню `<`, переключатели, разрешения и Dock.
 
 use objc2::runtime::AnyObject;
-use objc2::{msg_send, sel, DefinedClass, MainThreadOnly};
+use objc2::{sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSControlStateValueOn, NSEventType, NSSwitch, NSWindow,
+    NSApplication, NSApplicationActivationPolicy, NSEventType, NSWindow,
     NSWindowDidBecomeKeyNotification, NSWindowWillCloseNotification,
 };
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSPoint};
 
 use super::Controller;
 use crate::settings::Settings;
-use crate::tuning::DIVIDER_SETTLE_DELAY;
 
 impl Controller {
-    /// Клик по якорю. Левый → toggle (прятать/показывать), пока не идёт перенос. Правый → меню.
+    /// Клик по якорю. Левый → toggle (прятать/показывать). Правый → меню.
     /// Тип события берём из currentEvent — так разделяем левый/правый без
     /// присвоения statusItem.menu (иначе левый клик тоже открывал бы меню).
     pub(super) fn anchor_clicked(&self, sender: *mut AnyObject) {
@@ -22,7 +21,7 @@ impl Controller {
 
         if event_type == Some(NSEventType::RightMouseUp) {
             self.show_menu(sender);
-        } else if !self.ivars().moving.get() {
+        } else {
             self.toggle();
         }
     }
@@ -48,11 +47,6 @@ impl Controller {
         // Показ делает окно ключевым, и onWindowFocus: читает настройки внутри этого вызова.
         if let Some(settings) = self.ivars().settings.borrow().as_ref() {
             settings.show(self.mtm());
-        }
-        // Окно открыли снова на разделе «Расположение» — выбор раздела не меняется.
-        if self.layout_shown() {
-            // SAFETY: `onEditorNeedsIcons` — селектор самого контроллера.
-            let _: () = unsafe { msg_send![self, onEditorNeedsIcons] };
         }
     }
 
@@ -82,65 +76,12 @@ impl Controller {
         }
     }
 
-    /// Переключатель «Показывать панель».
-    pub(super) fn show_panel_switched(&self, sender: &NSSwitch) {
-        let on = sender.state() == NSControlStateValueOn;
-        crate::settings::set_show_panel(on);
-        if let Some(settings) = self.ivars().settings.borrow().as_ref() {
-            settings.refresh();
-        }
-        if let Some(items) = self.items() {
-            self.sync_panel(&items, self.ivars().hidden.get());
-        }
-    }
-
-    /// Переключатель «Автоматическое расположение». В авто разделителя в строке нет,
-    /// в ручном режиме он возвращается на своё место.
-    pub(super) fn automatic_layout_switched(&self, sender: &NSSwitch) {
-        if self.ivars().moving.get() {
-            if let Some(settings) = self.ivars().settings.borrow().as_ref() {
-                settings.refresh();
-            }
-            return;
-        }
-        let automatic = sender.state() == NSControlStateValueOn;
-        crate::settings::set_automatic_layout(automatic);
-        if let Some(settings) = self.ivars().settings.borrow().as_ref() {
-            settings.refresh();
-        }
-        self.show_divider(!automatic);
-        self.bump_epoch();
-        if automatic {
-            self.ivars().own_move.borrow_mut().take();
-            self.lock_editor();
-            self.read_after(DIVIDER_SETTLE_DELAY);
-        } else {
-            self.restore_layout();
-        }
-    }
-
     /// «Сбросить разрешения»: записи Nook убираются из Системных настроек, Nook
     /// перезапускается и спрашивает разрешения заново.
     pub(super) fn reset_permissions(&self) {
         crate::permissions::reset_all();
         crate::permissions::relaunch_later();
         NSApplication::sharedApplication(self.mtm()).terminate(None);
-    }
-
-    /// Тема macOS сменилась: панель сразу берёт картинки из кэша новой темы,
-    /// а раскрытая строка ещё и переснимается.
-    pub(super) fn theme_changed(&self) {
-        let theme = crate::theme::current();
-        if let Some(shroud) = self.ivars().shroud.borrow_mut().as_mut() {
-            shroud.mark_stale();
-        }
-        let target: &AnyObject = self.as_ref();
-        if let Some(panel) = self.ivars().panel.borrow_mut().as_mut() {
-            panel.set_theme(self.mtm(), target, theme);
-        }
-        if !self.ivars().hidden.get() {
-            self.read_after(DIVIDER_SETTLE_DELAY);
-        }
     }
 
     /// Окно настроек или разрешений сообщает контроллеру, что стало активным и что закрывается.

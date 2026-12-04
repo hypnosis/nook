@@ -1,9 +1,7 @@
 //! Панель под строкой меню: показывается, пока иконки раскрыты.
 //!
-//! Рисует иконки, которые модель раскладки отвела панели, в её порядке. Картинки
-//! хранятся по иконке отдельно для светлой и тёмной темы: неудачный снимок оставляет
-//! прежнюю картинку, смена темы перерисовывает панель сразу. Без картинок панель не
-//! показывается.
+//! Рисует иконки, которые модель раскладки отвела панели, в её порядке. Картинки — маски,
+//! цвет под тему даёт macOS. Без картинок панель не показывается.
 
 use std::collections::HashMap;
 
@@ -11,12 +9,10 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSBackingStoreType, NSButton, NSEvent, NSEventMask, NSImage, NSPanel, NSStatusWindowLevel, NSView,
+    NSBackingStoreType, NSButton, NSColor, NSEvent, NSEventMask, NSImage, NSPanel, NSStatusWindowLevel, NSView,
     NSWindow, NSWindowButton, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{NSArray, NSNumber, NSPoint, NSRect, NSSize};
-
-use crate::theme::{self, Theme};
 
 // HARDCODE: размеры панели; вынести в конфиг позже.
 const PANEL_WIDTH: f64 = 240.0;
@@ -25,16 +21,9 @@ const PANEL_GAP: f64 = 4.0;
 const ICON_SPACING: f64 = 4.0;
 const PANEL_PADDING: f64 = 8.0;
 
-/// Картинка иконки в одной теме; `real` — снята в этой теме, иначе инверсия из другой.
-struct Picture {
-    image: Retained<NSImage>,
-    real: bool,
-}
-
 pub struct Panel {
     window: Retained<NSPanel>,
-    theme: Theme,
-    pictures: [HashMap<u32, Picture>; 2],
+    pictures: HashMap<u32, Retained<NSImage>>,
     /// Иконки панели слева направо — вид модели раскладки.
     order: Vec<u32>,
     /// Куда поставить панель, когда придут снимки: правый край и низ.
@@ -74,8 +63,7 @@ impl Panel {
         window.setHasShadow(true);
         Self {
             window,
-            theme: theme::current(),
-            pictures: [HashMap::new(), HashMap::new()],
+            pictures: HashMap::new(),
             order: Vec::new(),
             pending: None,
         }
@@ -102,8 +90,12 @@ impl Panel {
             return;
         }
         let Some((right, bottom)) = self.pending.take() else { return };
-        let width = self.window.frame().size.width;
-        self.window.setFrameOrigin(NSPoint::new(right - width, bottom));
+        let frame = self.window.frame();
+        let origin = NSPoint::new(right - frame.size.width, bottom);
+        if self.window.isVisible() && frame.origin == origin {
+            return;
+        }
+        self.window.setFrameOrigin(origin);
         self.window.orderFrontRegardless();
     }
 
@@ -113,14 +105,12 @@ impl Panel {
             return;
         }
         self.order = order.to_vec();
-        for pictures in &mut self.pictures {
-            pictures.retain(|id, _| order.contains(id));
-        }
+        self.pictures.retain(|id, _| order.contains(id));
         self.render(mtm, target);
         self.place_if_ready();
     }
 
-    /// Свежие снимки для текущей темы; для другой темы — инверсия, если настоящих там нет.
+    /// Свежие картинки иконок; те же, что в прошлый раз, ничего не меняют.
     pub fn set_icons(
         &mut self,
         mtm: MainThreadMarker,
@@ -128,41 +118,28 @@ impl Panel {
         images: &NSArray<NSImage>,
         ids: &NSArray<NSNumber>,
     ) {
-        let opposite = self.theme.opposite();
+        let mut changed = false;
         for (id, image) in ids.iter().map(|id| id.unsignedIntValue()).zip(images.iter()) {
-            if !self.order.contains(&id) {
+            let same = self.pictures.get(&id).is_some_and(|known| std::ptr::eq(Retained::as_ptr(known), Retained::as_ptr(&image)));
+            if !self.order.contains(&id) || same {
                 continue;
             }
-            let fitted = theme::fit(&image, self.theme);
-            if self.pictures[opposite.index()].get(&id).is_none_or(|picture| !picture.real) {
-                let image = theme::fit(&fitted, opposite);
-                self.pictures[opposite.index()].insert(id, Picture { image, real: false });
-            }
-            self.pictures[self.theme.index()].insert(id, Picture { image: fitted, real: true });
+            changed = true;
+            self.pictures.insert(id, image);
         }
-        self.render(mtm, target);
+        if changed {
+            self.render(mtm, target);
+        }
         self.place_if_ready();
     }
 
-    /// Есть что показать в текущей теме.
     fn has_icons(&self) -> bool {
-        self.order.iter().any(|id| self.pictures[self.theme.index()].contains_key(id))
-    }
-
-    /// Меняет иконки под новую тему из кэша, без пересъёмки. Фон и скругление
-    /// рисует сама macOS как у обычного окна.
-    pub fn set_theme(&mut self, mtm: MainThreadMarker, target: &AnyObject, theme: Theme) {
-        if theme == self.theme {
-            return;
-        }
-        self.theme = theme;
-        self.render(mtm, target);
+        self.order.iter().any(|id| self.pictures.contains_key(id))
     }
 
     /// Картинки иконок панели по порядку; иконка без картинки пока не показывается.
     fn visible(&self) -> Vec<(u32, &Retained<NSImage>)> {
-        let pictures = &self.pictures[self.theme.index()];
-        self.order.iter().filter_map(|id| pictures.get(id).map(|picture| (*id, &picture.image))).collect()
+        self.order.iter().filter_map(|id| self.pictures.get(id).map(|image| (*id, image))).collect()
     }
 
     /// Ставит клоны иконок в ряд и подгоняет ширину, правый край остаётся на месте.
@@ -180,6 +157,8 @@ impl Panel {
                 NSButton::buttonWithImage_target_action(image, Some(target), Some(sel!(onCloneClick:)), mtm)
             };
             view.setBordered(false);
+            // Маска иконки красится цветом текста, как в строке; без этого AppKit берёт серый.
+            view.setContentTintColor(Some(&NSColor::labelColor()));
             view.setRefusesFirstResponder(true);
             view.sendActionOn(NSEventMask::LeftMouseDown);
             view.setTag(*id as isize);

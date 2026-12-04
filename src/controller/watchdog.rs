@@ -6,24 +6,29 @@ use objc2::{sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::NSEvent;
 
 use super::Controller;
-use crate::bar::Order;
+use crate::bar::{BarWindows, Order};
 use crate::status_bar::{self, ANCHOR_SYMBOL_HIDDEN, ANCHOR_SYMBOL_SHOWN};
 use crate::timer::Timer;
 use crate::tuning::{ORDER_BAD_READS, ORDER_CHECK_INTERVAL, SCREEN_SETTLE};
 
 impl Controller {
-    /// Сторож: нарушенный порядок, державшийся несколько проверок подряд, блокирует скрытие и
-    /// ставит ⚠. Спрятанный `<` — не нарушение: его прячет macOS, и место `<` Nook не меняет.
+    /// Тик сторожа, пока строка раскрыта: одно чтение строки в фоне на порядок и на панель.
     pub(super) fn check_order(&self) {
         let settling = self
             .ivars()
             .screens_changed
             .get()
             .is_some_and(|at| at.elapsed() < SCREEN_SETTLE);
-        if self.ivars().moving.get() || NSEvent::pressedMouseButtons() != 0 || settling {
+        if NSEvent::pressedMouseButtons() != 0 || settling {
             return;
         }
-        let (order, coords) = crate::bar::nook_order(self.notch_edge());
+        self.tick_read();
+    }
+
+    /// Вердикт сторожа по замеру строки: нарушенный порядок, державшийся несколько проверок
+    /// подряд, блокирует скрытие и ставит ⚠. Спрятанный `<` — не нарушение: его прячет macOS.
+    pub(super) fn judge_order(&self, windows: &BarWindows) -> Order {
+        let (order, coords) = crate::bar::nook_order(windows, self.notch_edge(), super::panel::uses_spacer());
         match order {
             Order::Unknown | Order::Hidden => {}
             Order::Ok => {
@@ -34,7 +39,6 @@ impl Controller {
                         status_bar::set_anchor_symbol(&items, self.mtm(), symbol);
                     }
                     log::info!("сторож: порядок восстановлен — {coords}");
-                    self.request_read();
                 }
             }
             Order::Misordered => {
@@ -45,6 +49,7 @@ impl Controller {
                 }
             }
         }
+        order
     }
 
     /// Экраны сменились: строка раскладывается заново, сторож переждёт.

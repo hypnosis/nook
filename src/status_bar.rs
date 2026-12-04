@@ -6,7 +6,7 @@
 //! ```
 //!
 //! Ширина якоря не меняется. Спейсер растёт влево от якоря и выталкивает за край иконки
-//! левее себя.
+//! левее себя. Когда прячет macOS (ограничение видимости), спейсер убран из строки.
 //!
 //! macOS размещает элементы асинхронно и иногда оставляет элемент на x=0 без места. Спейсер
 //! создаётся первым, застрявший элемент контроллер пересоздаёт, а сворачивание идёт только
@@ -24,7 +24,6 @@ use crate::tuning::{ANCHOR_DEFAULT_PLACE, NARROW_ITEM_WIDTH, SPACER_DEFAULT_PLAC
 /// Стабильные имена автосохранения позиций (Cmd+drag переживает перезапуск).
 pub const ANCHOR_AUTOSAVE: &str = "nook-anchor";
 pub const SPACER_AUTOSAVE: &str = "nook-spacer";
-
 /// x элемента строки, которого macOS ещё не разместила.
 pub const UNPLACED_X: f64 = 0.0;
 
@@ -39,7 +38,7 @@ pub const ANCHOR_SYMBOL_HIDDEN: &str = "chevron.down";
 /// SF Symbol якоря: guard заблокировал скрытие — треугольник предупреждения.
 pub const ANCHOR_SYMBOL_BLOCKED: &str = "exclamationmark.triangle";
 
-/// Пара айтемов. Контроллер держит оба `Retained`, пока жив.
+/// Элементы Nook. Контроллер держит их, пока жив.
 #[derive(Clone)]
 pub struct StatusItems {
     pub anchor: Retained<NSStatusItem>,
@@ -93,6 +92,7 @@ unsafe fn make_anchor(
     anchor.setAutosaveName(Some(&NSString::from_str(ANCHOR_AUTOSAVE)));
     if let Some(button) = anchor.button(mtm) {
         set_button_symbol(&button, ANCHOR_SYMBOL_SHOWN);
+        fit_anchor(&anchor, &button, ANCHOR_SYMBOL_SHOWN);
         button.setToolTip(Some(&NSString::from_str(strings::anchor_tooltip(lang))));
         button.setTarget(Some(target));
         button.setAction(Some(action_for_click()));
@@ -156,10 +156,26 @@ pub fn set_anchor_symbol(items: &StatusItems, mtm: MainThreadMarker, symbol_name
     let Some(button) = items.anchor.button(mtm) else {
         return;
     };
-    if symbol_name == ANCHOR_SYMBOL_BLOCKED && set_button_blocked_icon(&button) {
-        return;
+    if !(symbol_name == ANCHOR_SYMBOL_BLOCKED && set_button_blocked_icon(&button)) {
+        set_button_symbol(&button, symbol_name);
     }
-    set_button_symbol(&button, symbol_name);
+    fit_anchor(&items.anchor, &button, symbol_name);
+}
+
+/// Ширина якоря: шевроны «показано» и «спрятано» делят одну ширину по более широкому,
+/// иначе смена шеврона сдвигает иконки левее `<`. Прочие картинки — своей ширины.
+fn fit_anchor(anchor: &NSStatusItem, button: &objc2_app_kit::NSStatusBarButton, symbol_name: &str) {
+    let chevrons = [ANCHOR_SYMBOL_SHOWN, ANCHOR_SYMBOL_HIDDEN];
+    let width = |name: &str| {
+        NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)
+            .map(|image| image.size().width)
+    };
+    let fixed = chevrons.contains(&symbol_name).then(|| {
+        let padding = button.intrinsicContentSize().width - button.image()?.size().width;
+        let widest = chevrons.iter().filter_map(|name| width(name)).fold(0.0, f64::max);
+        Some((widest + padding).ceil())
+    });
+    anchor.setLength(fixed.flatten().unwrap_or(NSVariableStatusItemLength));
 }
 
 /// Загружает системный SF Symbol и ставит его картинкой на кнопку. Если символа

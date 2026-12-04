@@ -25,8 +25,8 @@ use crate::ui_style::{self, button, grid, label, wrapping_label, SPACING};
 
 const SHOW_PANEL_KEY: &str = "showPanel";
 const AUTOMATIC_LAYOUT_KEY: &str = "automaticLayout";
-const PANEL_ORDER_KEY: &str = "panelOrder";
 const DEBUG_LOG_KEY: &str = "debugLog";
+const PANEL_APPS_KEY: &str = "panelApps";
 const LAYOUT_PANE: usize = 1;
 
 // HARDCODE: размеры окна настроек; вынести в конфиг позже.
@@ -46,6 +46,18 @@ const CONTENT_TOP: f64 = 48.0;
 const SIDEBAR_ICON_GAP: f64 = 6.0;
 /// Отступ строки боковой панели от левого края.
 const SIDEBAR_ROW_INSET: f64 = 4.0;
+
+/// Приложения панели (bundle id) в порядке панели, вместе с закрытыми.
+pub fn panel_apps() -> Vec<String> {
+    let list = NSUserDefaults::standardUserDefaults().stringArrayForKey(&NSString::from_str(PANEL_APPS_KEY));
+    list.map(|list| list.iter().map(|app| app.to_string()).collect()).unwrap_or_default()
+}
+
+pub fn set_panel_apps(apps: &[String]) {
+    let names: Vec<Retained<NSString>> = apps.iter().map(|app| NSString::from_str(app)).collect();
+    let list = objc2_foundation::NSArray::from_retained_slice(&names);
+    unsafe { NSUserDefaults::standardUserDefaults().setObject_forKey(Some(&list), &NSString::from_str(PANEL_APPS_KEY)) };
+}
 
 /// Показывать ли панель под строкой меню (по умолчанию да).
 pub fn show_panel() -> bool {
@@ -71,23 +83,6 @@ pub fn set_automatic_layout(on: bool) {
 /// Режим отладки с логом: включается только из Терминала через `defaults write`, в интерфейсе его нет.
 pub fn debug_log() -> bool {
     NSUserDefaults::standardUserDefaults().boolForKey(&NSString::from_str(DEBUG_LOG_KEY))
-}
-
-/// Сохранённый порядок панели: имена приложений её иконок слева направо.
-pub fn panel_order() -> Vec<String> {
-    NSUserDefaults::standardUserDefaults()
-        .stringArrayForKey(&NSString::from_str(PANEL_ORDER_KEY))
-        .map(|names| names.iter().map(|name| name.to_string()).collect())
-        .unwrap_or_default()
-}
-
-pub fn set_panel_order(names: &[String]) {
-    let names: Vec<Retained<NSString>> = names.iter().map(|name| NSString::from_str(name)).collect();
-    let names = NSArray::from_retained_slice(&names);
-    // SAFETY: массив строк — допустимое значение для NSUserDefaults.
-    unsafe {
-        NSUserDefaults::standardUserDefaults().setObject_forKey(Some(&names), &NSString::from_str(PANEL_ORDER_KEY));
-    }
 }
 
 pub struct Settings {
@@ -222,11 +217,6 @@ impl Settings {
     /// Окно на экране и в нём открыт раздел «Расположение».
     pub fn is_layout_shown(&self) -> bool {
         self.window.isVisible() && self.sidebar.selected() == Some(LAYOUT_PANE)
-    }
-
-    /// С разделом «Расположение» сейчас работают: окно настроек активно.
-    pub fn is_layout_active(&self) -> bool {
-        self.window.isKeyWindow() && self.is_layout_shown()
     }
 
     pub fn show(&self, mtm: MainThreadMarker) {

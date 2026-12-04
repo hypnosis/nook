@@ -1,8 +1,5 @@
-//! Шторка: крышка со снимком пустой полосы строки меню поверх иконок панели. Пока строка
-//! раскрыта, иконки панели стоят у чёлки под ней: их не видно, и мышь до них не доходит.
-//! Клик по крышке — как по пустой строке меню, Nook при этом не становится активным.
-
-use std::thread;
+//! Шторка: окно над строкой меню со снимком полосы строки. Под ней на миг встают иконки, которые
+//! Nook снимает или нажимает: их не видно, и мышь пользователя до них не доходит.
 
 use objc2::rc::Retained;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
@@ -10,19 +7,12 @@ use objc2_app_kit::{
     NSBackingStoreType, NSColor, NSImage, NSImageView, NSPanel, NSScreen, NSStatusWindowLevel,
     NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::CGRect;
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
-/// Картинка пустой полосы, её место и поколение строки, для которого она снята.
-pub type Picture = (CFRetained<CGImage>, CGRect, u64);
-
 pub struct Shroud {
     window: Retained<NSPanel>,
-    /// Полоса, которую шторка закрывает сейчас или закрывала последней, в координатах CG.
-    rect: Option<CGRect>,
-    /// Картинка могла устареть: шторка показана заново или сменилась тема.
-    stale: bool,
 }
 
 impl Shroud {
@@ -48,101 +38,32 @@ impl Shroud {
                 | NSWindowCollectionBehavior::Stationary
                 | NSWindowCollectionBehavior::IgnoresCycle,
         );
-        Self { window, rect: None, stale: true }
+        Self { window }
     }
 
-    /// Показывает `image` в прямоугольнике `rect` — координаты CG, от левого верхнего
-    /// угла основного экрана, как у окон иконок.
+    /// Показывает `image` в прямоугольнике `rect` — координаты CG, от левого верхнего угла
+    /// основного экрана.
     pub fn show(&mut self, mtm: MainThreadMarker, image: &CGImage, rect: CGRect) {
-        // Начало координат Cocoa — низ основного экрана (первого в списке), а не экрана с активным окном.
-        let Some(primary) = NSScreen::screens(mtm).firstObject() else {
-            return;
-        };
+        // Начало координат Cocoa — низ основного экрана (первого в списке).
+        let Some(primary) = NSScreen::screens(mtm).firstObject() else { return };
         let top = primary.frame().origin.y + primary.frame().size.height;
         let size = NSSize::new(rect.size.width, rect.size.height);
         let frame = NSRect::new(NSPoint::new(rect.origin.x, top - rect.origin.y - rect.size.height), size);
         let picture = NSImage::initWithCGImage_size(NSImage::alloc(), image, size);
-        self.window.setContentView(Some(&NSImageView::imageViewWithImage(&picture, mtm)));
+        let view = NSImageView::imageViewWithImage(&picture, mtm);
+        view.setImageScaling(objc2_app_kit::NSImageScaling::ScaleAxesIndependently);
+        self.window.setContentView(Some(&view));
         self.window.setFrame_display(frame, true);
+        self.window.setIgnoresMouseEvents(false);
         self.window.orderFrontRegardless();
-        self.rect = Some(rect);
-        self.stale = false;
     }
 
-    /// Снова показывает прошлую картинку на прошлом месте; следующее чтение её переснимет.
-    pub fn show_again(&mut self) {
-        if self.rect.is_some() {
-            self.window.orderFrontRegardless();
-            self.stale = true;
-        }
-    }
-
-    /// Картинку пора переснять: сменилась тема строки.
-    pub fn mark_stale(&mut self) {
-        self.stale = true;
-    }
-
-    /// Шторке нужна новая картинка для полосы `left..right`: шторка спрятана, полоса другая
-    /// или картинка устарела.
-    pub fn needs_shot(&self, left: f64, right: f64) -> bool {
-        !self.is_shown()
-            || self.stale
-            || self.rect.is_none_or(|rect| {
-                (rect.origin.x - left).abs() > 0.5 || (rect.origin.x + rect.size.width - right).abs() > 0.5
-            })
-    }
-
-    pub fn hide(&self) {
+    pub fn hide(&mut self) {
         self.window.orderOut(None);
     }
 
-    /// Шторка сейчас на экране.
-    pub fn is_shown(&self) -> bool {
-        self.window.isVisible()
-    }
-
-    /// Полоса последнего показа: по ней шторка встаёт при следующем раскрытии.
-    pub fn rect(&self) -> Option<CGRect> {
-        self.rect
-    }
-
-    /// Номер окна шторки: снимки полосы её исключают.
+    /// Номер окна шторки: снимки экрана её исключают.
     pub fn window_id(&self) -> u32 {
         self.window.windowNumber() as u32
     }
-}
-
-/// Снимок полосы `left..right` во всю высоту строки без окон строки меню и самой шторки
-/// `shroud_id`: пустая строка. Картинка и её прямоугольник в координатах CG.
-fn shoot(left: f64, right: f64, shroud_id: u32) -> Option<(CFRetained<CGImage>, CGRect)> {
-    let layout = crate::capture::icon_layout();
-    let height = layout.first().map(|window| window.height).filter(|_| right > left)?;
-    let rect = CGRect::new(CGPoint::new(left, 0.0), CGSize::new(right - left, height));
-    let mut hidden: Vec<u32> = layout.iter().map(|window| window.id).collect();
-    hidden.push(shroud_id);
-    crate::capture::screen_rect(rect, &hidden).map(|image| (image, rect))
-}
-
-/// Снимает полосу сразу, блокируя поток: перед раскрытием и сужением, пока картинки нет.
-pub fn shoot_now(left: f64, right: f64, shroud_id: u32) -> Option<(CFRetained<CGImage>, CGRect)> {
-    shoot(left, right, shroud_id)
-}
-
-/// Снимает полосу в фоне и отдаёт картинку контроллеру.
-pub fn shoot_later(left: f64, right: f64, shroud_id: u32, epoch: u64) {
-    thread::spawn(move || {
-        let Some((image, rect)) = shoot(left, right, shroud_id) else {
-            log::debug!("шторка: снимка полосы {left}..{right} нет");
-            return;
-        };
-        crate::controller::on_main(move |controller| controller.place_shroud((image, rect, epoch)));
-    });
-}
-
-/// Ждёт, пока строка встанет после сворачивания, и сообщает об этом контроллеру.
-pub fn hide_when_still() {
-    thread::spawn(|| {
-        crate::mover::wait_until_still();
-        crate::controller::on_main(|controller| controller.shroud_after_collapse());
-    });
 }

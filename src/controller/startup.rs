@@ -1,18 +1,18 @@
-//! Запуск: размещение элементов Nook, окно разрешений, стартовое чтение и сворачивание.
+//! Запуск: размещение элементов Nook, окно разрешений и сворачивание.
 
 use objc2::runtime::AnyObject;
 use objc2::{sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationDidChangeScreenParametersNotification, NSWindowDidMoveNotification, NSWorkspace,
-    NSWorkspaceDidActivateApplicationNotification,
+    NSApplication, NSApplicationDidChangeScreenParametersNotification, NSWindowDidMoveNotification,
 };
 use objc2_foundation::NSNotificationCenter;
 
 use super::Controller;
+use super::panel::uses_spacer;
 use crate::onboarding::Onboarding;
 use crate::status_bar::{self, StatusItems, UNPLACED_X};
 use crate::timer::Timer;
-use crate::tuning::{DIVIDER_SETTLE_DELAY, PLACEMENT_CHECK_INTERVAL, PLACEMENT_ESCALATE_AFTER, PLACEMENT_MAX_ATTEMPTS};
+use crate::tuning::{PLACEMENT_CHECK_INTERVAL, PLACEMENT_ESCALATE_AFTER, PLACEMENT_MAX_ATTEMPTS};
 
 impl Controller {
     /// Создаёт элементы Nook, подписывается на события строки, экранов и приложений, ставит меню.
@@ -20,9 +20,11 @@ impl Controller {
         let mtm = self.mtm();
         let target: &AnyObject = self.as_ref();
         let items = unsafe { status_bar::create(mtm, target, self.ivars().lang) };
+        items.spacer.setVisible(uses_spacer());
 
         *self.ivars().items.borrow_mut() = Some(items);
         self.ivars().hidden.set(false);
+        self.setup_panel();
 
         // Размещение элемента приходит как NSWindowDidMoveNotification: macOS шлёт его, когда
         // элемент получает настоящую координату.
@@ -32,15 +34,6 @@ impl Controller {
                 target,
                 sel!(onWindowMoved:),
                 Some(NSWindowDidMoveNotification),
-                None,
-            );
-        }
-        crate::theme::observe(target);
-        unsafe {
-            NSWorkspace::sharedWorkspace().notificationCenter().addObserver_selector_name_object(
-                target,
-                sel!(onAppActivated:),
-                Some(NSWorkspaceDidActivateApplicationNotification),
                 None,
             );
         }
@@ -63,17 +56,6 @@ impl Controller {
         self.show_onboarding_if_needed();
     }
 
-    /// Стартовый разделитель встал — читаем строку: чтение задаст длину разделителя и снимет
-    /// иконки панели. Если macOS забыла место разделителя, сначала восстанавливаем раскладку.
-    pub(super) fn divider_placed(&self) {
-        self.ivars().starting.set(true);
-        if self.ivars().restore_on_start.get() {
-            self.start_restore();
-        } else {
-            self.request_read();
-        }
-    }
-
     /// Проверка размещения айтемов (периодическая, после старта).
     /// Если айтем застрял на x=0 — пересоздаёт его (до лимита попыток).
     /// Когда ОБА размещены — запускает стартовое авто-скрытие и останавливается.
@@ -85,7 +67,7 @@ impl Controller {
 
         let lang = self.ivars().lang;
         let target: &AnyObject = self.as_ref();
-        let both_ok = is_placed(sx) && is_placed(ax);
+        let both_ok = (!uses_spacer() || is_placed(sx)) && is_placed(ax);
 
         // Оба размещены → общий финиш (событие могло уже его сделать) + стоп таймера.
         if both_ok {
@@ -111,7 +93,7 @@ impl Controller {
         }
 
         // Пересоздаётся застрявший элемент.
-        if sx == Some(UNPLACED_X) && self.ivars().spacer_retries.get() > 0 {
+        if uses_spacer() && sx == Some(UNPLACED_X) && self.ivars().spacer_retries.get() > 0 {
             self.ivars()
                 .spacer_retries
                 .set(self.ivars().spacer_retries.get() - 1);
@@ -131,6 +113,7 @@ impl Controller {
     fn recreate_items(&self, recreate: impl FnOnce(&mut StatusItems)) {
         let Some(mut items) = self.ivars().items.borrow_mut().take() else { return };
         recreate(&mut items);
+        items.spacer.setVisible(uses_spacer());
         *self.ivars().items.borrow_mut() = Some(items);
     }
 
@@ -147,24 +130,9 @@ impl Controller {
         *self.ivars().onboarding.borrow_mut() = Some(onboarding);
     }
 
-    /// Старт закончен: иконки панели сняты — строка сворачивается.
-    pub(super) fn finish_startup(&self) {
-        if self.ivars().starting.replace(false) && !self.ivars().hidden.get() {
-            self.toggle();
-        }
-    }
-
-    /// На старте разделитель так и не прочитался — сворачиваемся без снимков.
-    pub(super) fn finish_startup_if_stuck(&self) {
-        if self.ivars().starting.get() {
-            log::warn!("старт: разделитель не прочитан — сворачиваю без снимков панели");
-            self.finish_startup();
-        }
-    }
-
     /// Завершает стартовую настройку, когда оба элемента размещены (x>0). Зовётся из события
     /// перемещения окна и из проверки по таймеру; срабатывает один раз (`placement_done`),
-    /// отписывается от события и создаёт разделитель панели.
+    /// отписывается от события и сворачивает строку.
     pub(super) fn finish_placement_if_ready(&self) {
         if self.ivars().placement_done.get() {
             return;
@@ -172,7 +140,7 @@ impl Controller {
         let mtm = self.mtm();
         let Some(items) = self.items() else { return };
         let (sx, ax) = (status_bar::item_origin_x(&items.spacer, mtm), status_bar::item_origin_x(&items.anchor, mtm));
-        let both_ok = is_placed(sx) && is_placed(ax);
+        let both_ok = (!uses_spacer() || is_placed(sx)) && is_placed(ax);
         if !both_ok {
             return;
         }
@@ -188,14 +156,9 @@ impl Controller {
                 None,
             );
         }
-        if self.ivars().hidden.get() {
-            return;
+        if !self.ivars().hidden.get() {
+            self.toggle();
         }
-        let automatic = crate::settings::automatic_layout();
-        self.ivars().restore_on_start.set(!automatic && !crate::divider::has_saved_place());
-        *self.ivars().divider.borrow_mut() = Some(crate::divider::create(self.mtm()));
-        self.show_divider(!automatic);
-        crate::timer::after(self.as_ref(), DIVIDER_SETTLE_DELAY, sel!(onDividerPlaced:));
     }
 }
 

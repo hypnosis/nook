@@ -1,469 +1,289 @@
-//! Модель раскладки: единственное место, где решается, какие иконки в панели и в каком порядке.
-//! Порядок на диске — намерение, чтение строки — факт. Намерение меняют бросок в редакторе и
-//! Cmd+drag пользователя; осечка переноса Nook его не трогает. Панель и редактор только
-//! показывают вид модели.
+//! Модель раскладки: какие приложения правее `<`, в основном ряду и в панели, и кого разрешает
+//! ограничение видимости в каждом состоянии строки.
+//!
+//! ```text
+//! Ручной режим:  [ основной ряд ] <  [ справа ]      панель — список приложений, в строке не видна
+//! Авто:          [ за » ]  »  [ основной ряд ] <  [ справа ]
+//! ```
 
-/// Иконка прочитанной строки: номер окна, ключ для диска, если приложение известно,
-/// и нарисована ли она. Очерёдность ненарисованных macOS путает, событием она не считается.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Icon {
-    pub id: u32,
-    pub key: Option<String>,
-    pub drawn: bool,
+use crate::agent::IconWindow;
+use crate::status_bar::ANCHOR_AUTOSAVE;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// В панели приложения из списка; строку прячет ограничение видимости.
+    Manual,
+    /// В панели то, что не влезло: стоит за системной `»`.
+    Auto,
 }
 
-/// Строка меню целиком: иконки левее разделителя и правее него, слева направо.
+/// Иконки панели и основного ряда, слева направо.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Reading {
-    pub panel: Vec<Icon>,
-    pub main: Vec<Icon>,
+pub struct Rows {
+    pub panel: Vec<IconWindow>,
+    pub main: Vec<IconWindow>,
 }
 
-/// Чем новое чтение отличается от прошлого.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Change {
-    /// Состав и очерёдность прежние: ширины, чёлка, первое чтение.
-    Noise,
-    /// Иконка появилась или пропала.
-    Apps,
-    /// Те же иконки стоят иначе: Cmd+drag или бросок.
-    Moved,
+/// Авто: в панели то, что левее `<` ушло за системную `»`, остальное — основной ряд.
+pub fn overflow_rows(icons: &[IconWindow]) -> Rows {
+    let Some(anchor) = icons.iter().find(|icon| icon.name == ANCHOR_AUTOSAVE) else { return Rows::default() };
+    let mut rows = Rows::default();
+    for icon in icons.iter().filter(|icon| icon.pid != anchor.pid && icon.x < anchor.x) {
+        if icon.onscreen { rows.main.push(icon.clone()) } else { rows.panel.push(icon.clone()) }
+    }
+    rows
 }
 
-pub struct Layout {
-    /// Порядок панели на диске — намерение: ключи иконок, вместе с закрытыми приложениями.
-    saved: Vec<String>,
-    last: Option<Reading>,
-    panel: Vec<u32>,
-    main: Vec<u32>,
+// --- Ограничение видимости: три ряда по приложениям ---------------------------------------
+
+/// Приложение иконки — часть ключа до `#`. У системного значка его нет: такие держит macOS.
+pub fn app_of(icon: &IconWindow) -> Option<&str> {
+    if !icon.name.is_empty() {
+        return None;
+    }
+    icon.key.split_once('#').map(|(app, _)| app)
 }
 
-impl Layout {
-    pub fn new(saved: Vec<String>) -> Self {
-        Self { saved, last: None, panel: Vec::new(), main: Vec::new() }
-    }
-
-    pub fn panel(&self) -> &[u32] {
-        &self.panel
-    }
-
-    pub fn main(&self) -> &[u32] {
-        &self.main
-    }
-
-    /// Порядок панели для диска.
-    pub fn saved(&self) -> &[String] {
-        &self.saved
-    }
-
-    /// Принимает чтение строки, которую менял пользователь или приложения. Иконка, попавшая в
-    /// панель, входит в намерение рядом с соседом; вынесенная из панели — выходит. Остальные
-    /// ключи остаются, даже если иконка сейчас в основном ряду.
-    pub fn observe(&mut self, reading: Reading) -> Change {
-        self.observe_as(reading, false)
-    }
-
-    /// Принимает чтение после переноса Nook: вид следует строке, в намерение входят только
-    /// иконки, появившиеся за это время левее разделителя.
-    pub fn observe_own_move(&mut self, reading: Reading) -> Change {
-        self.observe_as(reading, true)
-    }
-
-    /// Удачный бросок становится намерением: брошенная в панель иконка встаёт по порядку
-    /// редактора `panel`, брошенная в основной ряд выходит из панели.
-    pub fn accept_drop(&mut self, id: u32, panel: Option<&[u32]>) {
-        match panel {
-            Some(order) => {
-                self.reorder_panel(order);
-                self.order_saved_by_panel();
-            }
-            None => {
-                let key = self.last.as_ref().and_then(|reading| key_of(reading, id)).map(str::to_owned);
-                if let Some(key) = key {
-                    let saved = self.saved.iter().filter(|saved| **saved != key).cloned().collect();
-                    self.set_saved(saved);
-                }
-            }
-        }
-    }
-
-    /// Порядок панели из редактора: состав прежний, меняется только очерёдность.
-    /// Возвращает, изменился ли порядок.
-    pub fn reorder_panel(&mut self, order: &[u32]) -> bool {
-        let mut panel: Vec<u32> = order.iter().copied().filter(|id| self.panel.contains(id)).collect();
-        panel.extend(self.panel.iter().copied().filter(|id| !order.contains(id)));
-        if panel == self.panel {
-            return false;
-        }
-        self.panel = panel;
-        self.order_saved_by_panel();
-        true
-    }
-
-    /// Строка совпадает с намерением: каждая иконка с известным ключом стоит в панели ровно
-    /// тогда, когда её ключ записан в порядке панели.
-    pub fn bar_matches_saved(&self) -> bool {
-        let Some(reading) = self.last.as_ref() else { return true };
-        let placed = |icons: &[Icon], in_panel: bool| {
-            icons.iter().all(|icon| icon.key.as_ref().is_none_or(|key| self.saved.contains(key) == in_panel))
-        };
-        placed(&reading.panel, true) && placed(&reading.main, false)
-    }
-
-    fn observe_as(&mut self, reading: Reading, own_move: bool) -> Change {
-        let previous = self.last.clone();
-        let change = self.take_reading(reading);
-        if let Some(previous) = previous.filter(|_| change != Change::Noise) {
-            self.follow_changes(&previous, own_move);
-        }
-        change
-    }
-
-    /// Вид модели по чтению: состав из строки, порядок панели по намерению.
-    fn take_reading(&mut self, reading: Reading) -> Change {
-        let Some(last) = self.last.take() else {
-            self.panel = by_saved(&reading.panel, &self.saved);
-            self.main = ids(&reading.main);
-            self.last = Some(reading);
-            return Change::Noise;
-        };
-        let same_panel = sorted(ids(&last.panel)) == sorted(ids(&reading.panel));
-        let same_main = sorted(ids(&last.main)) == sorted(ids(&reading.main)) && drawn(&last.main) == drawn(&reading.main);
-        if same_panel && same_main {
-            self.last = Some(reading);
-            return Change::Noise;
-        }
-        let everything =
-            |reading: &Reading| sorted(ids(&reading.panel).into_iter().chain(ids(&reading.main)).collect());
-        let change = if everything(&last) == everything(&reading) { Change::Moved } else { Change::Apps };
-
-        let now = ids(&reading.panel);
-        let mut panel: Vec<u32> = self.panel.iter().copied().filter(|id| now.contains(id)).collect();
-        for (index, icon) in reading.panel.iter().enumerate() {
-            if panel.contains(&icon.id) {
-                continue;
-            }
-            let at = self
-                .saved_place(icon, &panel, &reading)
-                .unwrap_or_else(|| after_left(&panel, reading.panel[..index].iter().map(|left| left.id)));
-            panel.insert(at, icon.id);
-        }
-        self.panel = panel;
-        self.main = ids(&reading.main);
-        self.last = Some(reading);
-        change
-    }
-
-    /// Место для иконки `icon` в панели `panel` по сохранённому порядку: перед первой
-    /// иконкой, сохранённой правее неё. Ключа нет на диске — `None`.
-    fn saved_place(&self, icon: &Icon, panel: &[u32], reading: &Reading) -> Option<usize> {
-        let rank = |key: &str| self.saved.iter().position(|saved| saved == key);
-        let own = rank(icon.key.as_deref()?)?;
-        let later = panel
-            .iter()
-            .position(|id| key_of(reading, *id).and_then(rank).is_some_and(|other| other > own));
-        Some(later.unwrap_or(panel.len()))
-    }
-
-    /// Намерение следует тому, что изменилось с прошлого чтения `previous`. После переноса Nook
-    /// в счёт идут только новые иконки: свою перестановку Nook сверяет отдельно.
-    fn follow_changes(&mut self, previous: &Reading, own_move: bool) {
-        let Some(reading) = self.last.as_ref() else { return };
-        let was_in_panel = |id: u32| previous.panel.iter().any(|icon| icon.id == id);
-        let was_present = |id: u32| was_in_panel(id) || previous.main.iter().any(|icon| icon.id == id);
-        let mut saved = self.saved.clone();
-        for (place, id) in self.panel.iter().enumerate() {
-            let Some(key) = key_of(reading, *id) else { continue };
-            let arrived = if own_move { !was_present(*id) } else { !was_in_panel(*id) };
-            if arrived && !saved.iter().any(|saved| saved == key) {
-                let left = self.panel[..place].iter().filter_map(|left| key_of(reading, *left).map(str::to_owned));
-                let at = after_left(&saved, left);
-                saved.insert(at, key.to_owned());
-            }
-        }
-        if !own_move {
-            let left_panel: Vec<&str> = reading
-                .main
-                .iter()
-                .filter(|icon| was_in_panel(icon.id))
-                .filter_map(|icon| icon.key.as_deref())
-                .collect();
-            saved.retain(|key| !left_panel.contains(&key.as_str()));
-        }
-        self.set_saved(saved);
-    }
-
-    /// Ключи иконок панели на диске встают в порядке панели на свои же места; ключи закрытых
-    /// приложений и иконок, стоящих сейчас в основном ряду, остаются где были.
-    fn order_saved_by_panel(&mut self) {
-        let Some(reading) = self.last.as_ref() else { return };
-        let keys: Vec<String> = self.panel.iter().filter_map(|id| key_of(reading, *id).map(str::to_owned)).collect();
-        let mut saved = self.saved.clone();
-        let mut slots: Vec<usize> = keys.iter().filter_map(|key| saved.iter().position(|saved| saved == key)).collect();
-        slots.sort_unstable();
-        let known: Vec<String> = keys.iter().filter(|key| saved.contains(key)).cloned().collect();
-        for (slot, key) in slots.into_iter().zip(known) {
-            saved[slot] = key;
-        }
-        for (index, key) in keys.iter().enumerate() {
-            if !saved.contains(key) {
-                let at = after_left(&saved, keys[..index].iter().cloned());
-                saved.insert(at, key.clone());
-            }
-        }
-        self.set_saved(saved);
-    }
-
-    fn set_saved(&mut self, saved: Vec<String>) {
-        if saved != self.saved {
-            log::info!("панель: порядок на диске {saved:?}");
-            self.saved = saved;
-        }
-    }
+/// Строка по приложениям: правее `<`, основной ряд левее `<` и панель. Ряд приложения с
+/// иконками по обе стороны `<` — «правее»: прячется всё приложение целиком.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Sections {
+    pub visible: Vec<String>,
+    pub main: Vec<String>,
+    pub panel: Vec<String>,
 }
 
-/// Место в `list` сразу за ближайшим соседом слева из `left` (ближний последним), которого
-/// `list` уже знает; таких нет — начало.
-fn after_left<T: PartialEq>(list: &[T], left: impl DoubleEndedIterator<Item = T>) -> usize {
-    left.rev().find_map(|item| list.iter().position(|known| *known == item)).map_or(0, |place| place + 1)
+/// Сводит чтение строки с прошлой картиной. Спрятанное приложение отдаёт прежние рамки,
+/// поэтому его иконки берутся из прошлой картины, пока оно запущено; видимое — из чтения.
+pub fn merge(
+    previous: &[IconWindow],
+    read: &[IconWindow],
+    shown: impl Fn(&str) -> bool,
+    running: impl Fn(&str) -> bool,
+) -> Vec<IconWindow> {
+    let honest = |icon: &&IconWindow| app_of(icon).is_none_or(&shown);
+    let mut icons: Vec<IconWindow> = read.iter().filter(honest).cloned().collect();
+    let kept = previous
+        .iter()
+        .filter(|icon| app_of(icon).is_some_and(|app| !shown(app) && running(app)))
+        .filter(|icon| !icons.iter().any(|other| other.key == icon.key));
+    icons.extend(kept.cloned().collect::<Vec<_>>());
+    icons.sort_by(|a, b| a.x.total_cmp(&b.x));
+    icons
 }
 
-/// Иконки панели в сохранённом порядке; незнакомые встают за соседом слева по строке.
-fn by_saved(icons: &[Icon], saved: &[String]) -> Vec<u32> {
-    let rank = |icon: &Icon| icon.key.as_ref().and_then(|key| saved.iter().position(|saved| saved == key));
-    let mut known: Vec<&Icon> = icons.iter().filter(|icon| rank(icon).is_some()).collect();
-    known.sort_by_key(|icon| rank(icon));
-    let mut panel: Vec<u32> = known.iter().map(|icon| icon.id).collect();
-    for (index, icon) in icons.iter().enumerate() {
-        if panel.contains(&icon.id) {
+/// Делит картину строки на ряды. `anchor_x` — левый край `<`, `panel` — приложения панели из
+/// настроек в их порядке. Закрытые приложения панели в ряд не попадают.
+pub fn sections(icons: &[IconWindow], anchor_x: f64, panel: &[String]) -> Sections {
+    let mut visible: Vec<String> = Vec::new();
+    let mut left: Vec<String> = Vec::new();
+    for icon in icons {
+        let Some(app) = app_of(icon) else { continue };
+        let row = if icon.x >= anchor_x { &mut visible } else { &mut left };
+        if !row.iter().any(|known| known == app) {
+            row.push(app.to_string());
+        }
+    }
+    left.retain(|app| !visible.contains(app));
+    let panel: Vec<String> = panel.iter().filter(|app| left.contains(app)).cloned().collect();
+    let main = left.into_iter().filter(|app| !panel.contains(app)).collect();
+    Sections { visible, main, panel }
+}
+
+/// Кого разрешить: `None` — строка целиком, без ограничения.
+/// - Свёрнуто — только правее `<`.
+/// - Раскрыто, ручной режим — все запущенные, кроме панели.
+/// - Раскрыто, авто — строка целиком: панель стоит за системной `»`.
+pub fn allowed(collapsed: bool, mode: Mode, sections: &Sections, running: &[String]) -> Option<Vec<String>> {
+    if collapsed {
+        return Some(sections.visible.clone());
+    }
+    if mode == Mode::Auto || sections.panel.is_empty() {
+        return None;
+    }
+    Some(running.iter().filter(|app| !sections.panel.contains(app)).cloned().collect())
+}
+
+/// Список раскрытой строки только растёт: закрывшееся приложение остаётся в нём, чтобы
+/// запуск и выход фоновых приложений не перестраивали строку. Приложения панели из него
+/// уходят всегда.
+pub fn grown(previous: &[String], list: Vec<String>, panel: &[String]) -> Vec<String> {
+    let mut grown: Vec<String> = previous.iter().cloned().chain(list).filter(|app| !panel.contains(app)).collect();
+    grown.sort();
+    grown.dedup();
+    grown
+}
+
+/// На время меню копии: видны только правее `<` и `app`, он встаёт вплотную к `<`.
+pub fn revealed(sections: &Sections, app: &str) -> Vec<String> {
+    let mut allowed = sections.visible.clone();
+    allowed.push(app.to_string());
+    allowed
+}
+
+/// Новый список панели после броска. `dropped` — приложения панели редактора слева направо,
+/// `present` — приложения, что сейчас в строке. Закрытое приложение держит место: встаёт
+/// правее того, кто был его левым соседом.
+pub fn edited_panel(previous: &[String], dropped: &[String], present: &[String]) -> Vec<String> {
+    let mut panel: Vec<String> = Vec::new();
+    for app in dropped {
+        if !panel.contains(app) {
+            panel.push(app.clone());
+        }
+    }
+    for (place, app) in previous.iter().enumerate() {
+        if present.contains(app) || panel.contains(app) {
             continue;
         }
-        let at = after_left(&panel, icons[..index].iter().map(|left| left.id));
-        panel.insert(at, icon.id);
+        let neighbour = previous[..place].iter().rev().find_map(|left| panel.iter().position(|kept| kept == left));
+        panel.insert(neighbour.map_or(0, |at| at + 1), app.clone());
     }
     panel
-}
-
-fn key_of(reading: &Reading, id: u32) -> Option<&str> {
-    reading.panel.iter().chain(&reading.main).find(|icon| icon.id == id)?.key.as_deref()
-}
-
-fn ids(icons: &[Icon]) -> Vec<u32> {
-    icons.iter().map(|icon| icon.id).collect()
-}
-
-fn drawn(icons: &[Icon]) -> Vec<u32> {
-    icons.iter().filter(|icon| icon.drawn).map(|icon| icon.id).collect()
-}
-
-fn sorted(mut ids: Vec<u32>) -> Vec<u32> {
-    ids.sort_unstable();
-    ids
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::status_bar::SPACER_AUTOSAVE;
 
-    fn reading(panel: &[(u32, &str)], main: &[(u32, &str)]) -> Reading {
-        let row = |icons: &[(u32, &str)]| {
-            icons.iter().map(|(id, key)| Icon { id: *id, key: Some(key.to_string()), drawn: true }).collect()
-        };
-        Reading { panel: row(panel), main: row(main) }
+    const OWN: i32 = 1;
+
+    fn icon(key: &str, x: f64, onscreen: bool) -> IconWindow {
+        IconWindow { name: String::new(), key: key.into(), pid: 2, x, width: 30.0, onscreen }
     }
 
-    fn saved(keys: &[&str]) -> Vec<String> {
-        keys.iter().map(|key| key.to_string()).collect()
+    fn own(name: &str, x: f64) -> IconWindow {
+        IconWindow { name: name.into(), key: name.into(), pid: OWN, x, width: 12.0, onscreen: true }
     }
 
-    /// Панель CleanShot, AdGuard, Ollama; основной ряд Hammer, Mask. В строке панель в другом порядке.
-    fn start() -> Layout {
-        let mut layout = Layout::new(saved(&["CleanShot", "AdGuard", "Ollama"]));
-        layout.observe(reading(&[(1, "Ollama"), (2, "CleanShot"), (3, "AdGuard")], &[(10, "Hammer"), (11, "Mask")]));
-        layout
+    fn keys(icons: &[IconWindow]) -> Vec<&str> {
+        icons.iter().map(|icon| icon.key.as_str()).collect()
     }
 
-    #[test]
-    fn first_reading_takes_saved_order() {
-        let layout = start();
-        assert_eq!(layout.panel(), &[2, 3, 1]);
-        assert_eq!(layout.main(), &[10, 11]);
+    fn strings(keys: &[&str]) -> Vec<String> {
+        keys.iter().map(|key| (*key).to_string()).collect()
     }
 
     #[test]
-    fn scenario_1_2_noise_changes_nothing() {
-        let mut layout = start();
-        let shuffled = reading(&[(3, "AdGuard"), (1, "Ollama"), (2, "CleanShot")], &[(10, "Hammer"), (11, "Mask")]);
-        assert_eq!(layout.observe(shuffled), Change::Noise);
-        assert_eq!(layout.panel(), &[2, 3, 1]);
-        assert_eq!(layout.saved(), saved(&["CleanShot", "AdGuard", "Ollama"]));
+    fn expanded_list_only_grows_and_drops_panel_apps() {
+        let previous = strings(&["a.closed", "b.main", "c.now.panel"]);
+        let list = strings(&["b.main", "d.new"]);
+        let panel = strings(&["c.now.panel"]);
+        assert_eq!(grown(&previous, list, &panel), strings(&["a.closed", "b.main", "d.new"]));
     }
 
     #[test]
-    fn scenario_1_hidden_main_icons_shuffle_is_noise() {
-        let mut layout = Layout::new(Vec::new());
-        let mut first = reading(&[(1, "Ollama")], &[(10, "Hammer"), (11, "Mask"), (12, "Clock")]);
-        first.main[0].drawn = false;
-        first.main[1].drawn = false;
-        layout.observe(first);
-        let mut shuffled = reading(&[(1, "Ollama")], &[(11, "Mask"), (10, "Hammer"), (12, "Clock")]);
-        shuffled.main[0].drawn = false;
-        shuffled.main[1].drawn = false;
-        assert_eq!(layout.observe(shuffled), Change::Noise);
-        assert_eq!(layout.main(), &[10, 11, 12]);
+    fn auto_panel_is_behind_overflow() {
+        let icons = vec![
+            icon("a", 860.0, false),
+            icon("b", 890.0, true),
+            own(SPACER_AUTOSAVE, 992.0),
+            own(ANCHOR_AUTOSAVE, 1004.0),
+            icon("clock", 1040.0, true),
+        ];
+        let rows = overflow_rows(&icons);
+        assert_eq!((keys(&rows.panel), keys(&rows.main)), (vec!["a"], vec!["b"]));
     }
 
     #[test]
-    fn scenario_3_4_5_same_bar_keeps_layout() {
-        let mut layout = start();
-        let same = reading(&[(1, "Ollama"), (2, "CleanShot"), (3, "AdGuard")], &[(10, "Hammer"), (11, "Mask")]);
-        assert_eq!(layout.observe(same.clone()), Change::Noise);
-        assert_eq!(layout.observe(same), Change::Noise);
-        assert_eq!(layout.panel(), &[2, 3, 1]);
+    fn no_anchor_means_nothing_to_split() {
+        assert_eq!(overflow_rows(&[icon("a", 860.0, false)]), Rows::default());
+    }
+
+    // --- ограничение видимости ---
+
+    fn app(bundle: &str, index: usize, x: f64) -> IconWindow {
+        IconWindow { name: String::new(), key: format!("{bundle}#{index}"), pid: 2, x, width: 30.0, onscreen: true }
+    }
+
+    fn system(name: &str, x: f64) -> IconWindow {
+        IconWindow { name: name.into(), key: format!("{name}#0"), pid: 3, x, width: 30.0, onscreen: true }
+    }
+
+    const ANCHOR: f64 = 1000.0;
+
+    fn line() -> Vec<IconWindow> {
+        vec![
+            app("panel.a", 0, 800.0),
+            app("main.b", 0, 850.0),
+            app("main.c", 0, 900.0),
+            own(ANCHOR_AUTOSAVE, ANCHOR),
+            app("right.d", 0, 1030.0),
+            system("clock", 1100.0),
+        ]
     }
 
     #[test]
-    fn scenario_6_restart_restores_order_with_new_windows() {
-        let mut layout = Layout::new(saved(&["CleanShot", "AdGuard", "Ollama"]));
-        layout.observe(reading(&[(51, "AdGuard"), (52, "Ollama"), (53, "CleanShot")], &[(60, "Hammer")]));
-        assert_eq!(layout.panel(), &[53, 51, 52]);
+    fn rows_follow_anchor_and_panel_list() {
+        let rows = sections(&line(), ANCHOR, &strings(&["panel.a", "closed.z"]));
+        assert_eq!(rows.visible, strings(&["right.d"]));
+        assert_eq!(rows.main, strings(&["main.b", "main.c"]));
+        assert_eq!(rows.panel, strings(&["panel.a"]));
     }
 
     #[test]
-    fn scenario_7_drop_inside_panel_reorders() {
-        let mut layout = start();
-        assert!(layout.reorder_panel(&[1, 2, 3]));
-        assert_eq!(layout.panel(), &[1, 2, 3]);
-        assert_eq!(layout.saved(), saved(&["Ollama", "CleanShot", "AdGuard"]));
+    fn app_on_both_sides_counts_as_visible() {
+        let mut icons = line();
+        icons.push(app("right.d", 1, 950.0));
+        let rows = sections(&icons, ANCHOR, &strings(&["right.d"]));
+        assert_eq!((rows.visible, rows.panel), (strings(&["right.d"]), Vec::<String>::new()));
     }
 
     #[test]
-    fn scenario_7_drop_from_main_lands_where_dropped() {
-        let mut layout = start();
-        let moved = reading(&[(1, "Ollama"), (2, "CleanShot"), (3, "AdGuard"), (10, "Hammer")], &[(11, "Mask")]);
-        assert_eq!(layout.observe(moved), Change::Moved);
-        layout.reorder_panel(&[10, 2, 3, 1]);
-        assert_eq!(layout.panel(), &[10, 2, 3, 1]);
-        assert_eq!(layout.main(), &[11]);
+    fn collapsed_allows_only_right_of_anchor() {
+        let rows = sections(&line(), ANCHOR, &strings(&["panel.a"]));
+        assert_eq!(allowed(true, Mode::Manual, &rows, &[]), Some(strings(&["right.d"])));
     }
 
     #[test]
-    fn scenario_8_app_in_main_leaves_panel_alone() {
-        let mut layout = start();
-        let opened =
-            reading(&[(1, "Ollama"), (2, "CleanShot"), (3, "AdGuard")], &[(10, "Hammer"), (12, "Vorssaint"), (11, "Mask")]);
-        assert_eq!(layout.observe(opened), Change::Apps);
-        assert_eq!(layout.panel(), &[2, 3, 1]);
-        assert_eq!(layout.main(), &[10, 12, 11]);
+    fn expanded_hides_only_panel() {
+        // Сценарий 1–2: иконок больше или меньше — панель та же, в строке её не видно.
+        let rows = sections(&line(), ANCHOR, &strings(&["panel.a"]));
+        let running = strings(&["panel.a", "main.b", "main.c", "right.d", "new.e"]);
+        let expected = strings(&["main.b", "main.c", "right.d", "new.e"]);
+        assert_eq!(allowed(false, Mode::Manual, &rows, &running), Some(expected));
     }
 
     #[test]
-    fn scenario_8_closed_app_returns_to_its_place() {
-        let mut layout = start();
-        let closed = reading(&[(1, "Ollama"), (2, "CleanShot")], &[(10, "Hammer"), (11, "Mask")]);
-        assert_eq!(layout.observe(closed), Change::Apps);
-        assert_eq!(layout.panel(), &[2, 1]);
-        assert_eq!(layout.saved(), saved(&["CleanShot", "AdGuard", "Ollama"]));
-        let reopened = reading(&[(1, "Ollama"), (2, "CleanShot"), (30, "AdGuard")], &[(10, "Hammer"), (11, "Mask")]);
-        assert_eq!(layout.observe(reopened), Change::Apps);
-        assert_eq!(layout.panel(), &[2, 30, 1]);
+    fn expanded_without_panel_or_in_auto_lifts_restriction() {
+        let rows = sections(&line(), ANCHOR, &[]);
+        assert_eq!(allowed(false, Mode::Manual, &rows, &strings(&["main.b"])), None);
+        let rows = sections(&line(), ANCHOR, &strings(&["panel.a"]));
+        assert_eq!(allowed(false, Mode::Auto, &rows, &strings(&["main.b"])), None);
     }
 
     #[test]
-    fn scenario_8_new_icon_left_of_divider_follows_neighbour() {
-        let mut layout = start();
-        let opened =
-            reading(&[(1, "Ollama"), (40, "Docker"), (2, "CleanShot"), (3, "AdGuard")], &[(10, "Hammer"), (11, "Mask")]);
-        assert_eq!(layout.observe(opened), Change::Apps);
-        assert_eq!(layout.panel(), &[2, 3, 1, 40]);
-        assert_eq!(layout.saved(), saved(&["CleanShot", "AdGuard", "Ollama", "Docker"]));
+    fn reveal_shows_app_next_to_anchor() {
+        // Сценарий 3: на время меню видно правее `<` и нажатое приложение.
+        let rows = sections(&line(), ANCHOR, &strings(&["panel.a"]));
+        assert_eq!(revealed(&rows, "panel.a"), strings(&["right.d", "panel.a"]));
     }
 
     #[test]
-    fn scenario_9_cmd_drag_moves_between_rows() {
-        let mut layout = start();
-        let out = reading(&[(1, "Ollama"), (2, "CleanShot")], &[(3, "AdGuard"), (10, "Hammer"), (11, "Mask")]);
-        assert_eq!(layout.observe(out), Change::Moved);
-        assert_eq!(layout.panel(), &[2, 1]);
-        assert_eq!(layout.main(), &[3, 10, 11]);
-        assert_eq!(layout.saved(), saved(&["CleanShot", "Ollama"]));
-        let back = reading(&[(1, "Ollama"), (2, "CleanShot"), (11, "Mask")], &[(3, "AdGuard"), (10, "Hammer")]);
-        assert_eq!(layout.observe(back), Change::Moved);
-        assert_eq!(layout.panel(), &[2, 11, 1]);
+    fn hidden_app_keeps_previous_icons_while_running() {
+        let previous = line();
+        let mut read = line();
+        read[0].x = 999.0;
+        read.retain(|icon| icon.key != "main.c#0");
+        let shown = |app: &str| app != "panel.a" && app != "main.c";
+        let merged = merge(&previous, &read, shown, |app| app != "main.c");
+        let keys: Vec<&str> = merged.iter().map(|icon| icon.key.as_str()).collect();
+        assert_eq!(keys, vec!["panel.a#0", "main.b#0", ANCHOR_AUTOSAVE, "right.d#0", "clock#0"]);
+        assert_eq!(merged[0].x, 800.0);
     }
 
     #[test]
-    fn scenario_9_cmd_drag_inside_main_follows_bar() {
-        let mut layout = start();
-        let swapped = reading(&[(1, "Ollama"), (2, "CleanShot"), (3, "AdGuard")], &[(11, "Mask"), (10, "Hammer")]);
-        assert_eq!(layout.observe(swapped), Change::Moved);
-        assert_eq!(layout.main(), &[11, 10]);
-        assert_eq!(layout.panel(), &[2, 3, 1]);
+    fn drop_edits_panel_and_closed_app_keeps_place() {
+        // Сценарии 7 и 8: брошенная встаёт, куда бросили; закрытая держит место.
+        let previous = strings(&["a", "closed", "b"]);
+        let dropped = strings(&["a", "c", "b"]);
+        let present = strings(&["a", "b", "c"]);
+        assert_eq!(edited_panel(&previous, &dropped, &present), strings(&["a", "closed", "c", "b"]));
     }
 
     #[test]
-    fn failed_own_move_keeps_intent() {
-        let mut layout = start();
-        let missed = reading(&[(1, "Ollama")], &[(2, "CleanShot"), (3, "AdGuard"), (10, "Hammer"), (11, "Mask")]);
-        layout.observe_own_move(missed);
-        assert_eq!(layout.panel(), &[1]);
-        assert!(!layout.bar_matches_saved());
-        assert_eq!(layout.saved(), saved(&["CleanShot", "AdGuard", "Ollama"]));
-    }
-
-    #[test]
-    fn app_change_after_failed_move_keeps_intent() {
-        let mut layout = start();
-        layout.observe_own_move(reading(&[(1, "Ollama")], &[(2, "CleanShot"), (3, "AdGuard"), (10, "Hammer")]));
-        let opened = reading(&[(1, "Ollama")], &[(2, "CleanShot"), (3, "AdGuard"), (10, "Hammer"), (12, "Docker")]);
-        assert_eq!(layout.observe(opened), Change::Apps);
-        assert_eq!(layout.saved(), saved(&["CleanShot", "AdGuard", "Ollama"]));
-    }
-
-    #[test]
-    fn user_change_after_failed_move_keeps_intent() {
-        let mut layout = start();
-        layout.observe_own_move(reading(&[(1, "Ollama")], &[(2, "CleanShot"), (3, "AdGuard"), (10, "Hammer")]));
-        let dragged = reading(&[(1, "Ollama"), (10, "Hammer")], &[(2, "CleanShot"), (3, "AdGuard")]);
-        assert_eq!(layout.observe(dragged), Change::Moved);
-        assert_eq!(layout.saved(), saved(&["CleanShot", "AdGuard", "Ollama", "Hammer"]));
-        layout.reorder_panel(&[10, 1]);
-        assert_eq!(layout.saved(), saved(&["CleanShot", "AdGuard", "Hammer", "Ollama"]));
-    }
-
-    #[test]
-    fn new_icon_during_own_move_joins_intent() {
-        let mut layout = start();
-        let moved = reading(&[(2, "CleanShot"), (3, "AdGuard"), (1, "Ollama"), (40, "Docker")], &[(10, "Hammer")]);
-        layout.observe_own_move(moved);
-        assert_eq!(layout.saved(), saved(&["CleanShot", "AdGuard", "Ollama", "Docker"]));
-        assert!(layout.bar_matches_saved());
-    }
-
-    #[test]
-    fn accepted_drops_change_only_the_dropped_icon() {
-        let mut layout = start();
-        layout.observe_own_move(reading(&[(1, "Ollama"), (2, "CleanShot"), (10, "Hammer")], &[(3, "AdGuard")]));
-        layout.accept_drop(10, Some(&[10, 2, 1]));
-        assert_eq!(layout.saved(), saved(&["Hammer", "CleanShot", "AdGuard", "Ollama"]));
-        layout.observe_own_move(reading(&[(1, "Ollama"), (2, "CleanShot")], &[(10, "Hammer"), (3, "AdGuard")]));
-        layout.accept_drop(10, None);
-        assert_eq!(layout.saved(), saved(&["CleanShot", "AdGuard", "Ollama"]));
-    }
-
-    #[test]
-    fn restored_bar_matches_intent() {
-        let mut layout = start();
-        layout.observe_own_move(reading(&[(2, "CleanShot"), (3, "AdGuard"), (1, "Ollama")], &[(10, "Hammer")]));
-        assert!(layout.bar_matches_saved());
-    }
-
-    #[test]
-    fn unknown_owner_keeps_bar_neighbour() {
-        let mut layout = Layout::new(saved(&["AdGuard"]));
-        let mut first = reading(&[(3, "AdGuard"), (1, "Ollama")], &[]);
-        first.panel[1].key = None;
-        layout.observe(first);
-        assert_eq!(layout.panel(), &[3, 1]);
+    fn drop_out_of_panel_removes_app() {
+        let previous = strings(&["a", "b"]);
+        assert_eq!(edited_panel(&previous, &strings(&["a"]), &strings(&["a", "b"])), strings(&["a"]));
     }
 }

@@ -1,5 +1,4 @@
-//! Контроллер-делегат: владеет элементами Nook в строке и связывает строку, панель, шторку
-//! и редактор.
+//! Контроллер-делегат: владеет элементами Nook в строке, сворачивает и раскрывает её.
 //!
 //! Это `NSApplicationDelegate`. Элементы создаются в `applicationDidFinishLaunching:`, и
 //! контроллер держит их живыми, пока жив сам.
@@ -7,10 +6,10 @@
 //! Строка сворачивается только при целом порядке: спейсер строго левее якоря. Иначе она
 //! остаётся раскрытой, на якоре `⚠`, и пользователь правит порядок Cmd+drag.
 //!
-//! Раскладка идёт в одну сторону: строка читается одним чтением (`bar`), модель
-//! (`layout`) решает состав и порядок, панель и редактор показывают её вид.
+//! Иконки панели показывает своя панель под строкой; поток панели — в `panel.rs`.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::time::Instant;
 
 use dispatch2::DispatchQueue;
@@ -18,24 +17,23 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
 use objc2::MainThreadMarker;
 use objc2::{define_class, msg_send, DefinedClass, MainThreadOnly};
-use objc2_app_kit::{NSApplication, NSApplicationDelegate, NSButton, NSScreen, NSStatusItem, NSSwitch};
+use objc2_app_kit::{NSApplication, NSApplicationDelegate, NSButton, NSImage, NSScreen, NSStatusItem, NSSwitch};
 use objc2_foundation::NSNotification;
 
 use crate::auto_collapse::MouseMonitor;
-use crate::layout::Layout;
+use crate::agent::IconWindow;
+use crate::layout::Sections;
 use crate::onboarding::Onboarding;
 use crate::panel::Panel;
-use crate::settings::Settings;
 use crate::shroud::Shroud;
+use crate::settings::Settings;
 use crate::timer::Timer;
 use crate::status_bar::StatusItems;
 use crate::strings::{self, Lang};
 use crate::tuning::ITEM_MAX_RETRIES;
 
 mod collapse;
-mod moves;
-mod reading;
-mod shroud;
+mod panel;
 mod startup;
 mod ui;
 mod watchdog;
@@ -65,40 +63,37 @@ pub struct ControllerIvars {
     screens_changed: Cell<Option<Instant>>,
     /// Стартовое авто-скрытие уже запущено: его зовут и событие NSWindowDidMove, и таймер.
     placement_done: Cell<bool>,
-    /// Идёт старт: строка раскрыта, пока не сняты иконки панели.
-    starting: Cell<bool>,
-    /// На старте macOS не помнила место разделителя: раскладка восстанавливается переносами.
-    restore_on_start: Cell<bool>,
-    panel: RefCell<Option<Panel>>,
-    /// Таймер чтения строки: живёт, пока строка раскрыта.
-    bar_timer: RefCell<Option<Timer>>,
     /// Таймер сторожа: живёт, пока строка раскрыта и элементы Nook размещены.
     order_timer: RefCell<Option<Timer>>,
     /// Таймер проверки размещения на старте: живёт, пока элементы Nook не встали.
     placement_timer: RefCell<Option<Timer>>,
-    /// Таймер сторожа переноса: живёт, пока идёт перенос.
-    move_watchdog: RefCell<Option<Timer>>,
     settings: RefCell<Option<Settings>>,
     /// Окно разрешений: создаётся при запуске, если какого-то разрешения нет.
     onboarding: RefCell<Option<Onboarding>>,
-    /// Разделитель панели: создаётся на старте и живёт всё время работы.
-    divider: RefCell<Option<Retained<NSStatusItem>>>,
-    /// Модель раскладки: из неё строятся панель и редактор.
-    layout: RefCell<Layout>,
-    /// Номер окна разделителя у WindowServer.
-    divider_window: Cell<Option<u32>>,
-    /// Номер окна `<` у WindowServer.
-    anchor_window: Cell<Option<u32>>,
-    /// Поколение строки: растёт, когда Nook сам её меняет. Чтение старого поколения не принимается.
-    epoch: Cell<u64>,
-    /// Идёт перенос иконки.
-    moving: Cell<bool>,
-    /// Перенос Nook, итог которого сверит следующее чтение.
-    own_move: RefCell<Option<moves::OwnMove>>,
-    /// Мышь отвязана от курсора на время переноса.
-    mouse_taken: Cell<bool>,
-    /// Шторка над иконками панели у чёлки, пока строка раскрыта.
+    /// Шторка над полосой панели на время прохода снимков и вторая — над левой частью строки, пока нажата `»`.
     shroud: RefCell<Option<Shroud>>,
+    spill: RefCell<Option<Shroud>>,
+    panel: RefCell<Option<Panel>>,
+    /// Картина строки: прочитанные иконки и прежние иконки спрятанных приложений.
+    icons: RefCell<Vec<IconWindow>>,
+    /// Ряды строки по приложениям.
+    sections: RefCell<Sections>,
+    /// Приложения панели, которые уже проявлялись ради снимка.
+    shot_apps: RefCell<Vec<String>>,
+    /// Приложения, снятые на ходу: снимутся заново при следующем раскрытии.
+    reshoot: RefCell<Vec<String>>,
+    /// Список ограничения раскрытой строки: растёт, пока строка раскрыта.
+    grown: RefCell<Vec<String>>,
+    /// Приложение, оставленное у `<`: нажатие через Accessibility его не открыло.
+    kept: RefCell<Option<panel::Kept>>,
+    /// Ключи иконок по номерам, которые получают копии в панели и редакторе.
+    keys: RefCell<Vec<String>>,
+    /// Снимок каждой иконки без фона строки и ширина, при которой он снят.
+    pictures: RefCell<HashMap<String, (Retained<NSImage>, f64)>>,
+    /// Поколение строки: растёт при каждом сворачивании и раскрытии.
+    epoch: Cell<u64>,
+    /// Фоновое чтение строки уже идёт.
+    reading: Cell<bool>,
 }
 
 define_class!(
@@ -142,44 +137,6 @@ define_class!(
             self.refresh_windows();
         }
 
-        #[unsafe(method(onToggleShowPanel:))]
-        fn on_toggle_show_panel(&self, sender: &NSSwitch) {
-            self.show_panel_switched(sender);
-        }
-
-        #[unsafe(method(onToggleAutomaticLayout:))]
-        fn on_toggle_automatic_layout(&self, sender: &NSSwitch) {
-            self.automatic_layout_switched(sender);
-        }
-
-        #[unsafe(method(onEditorNeedsIcons))]
-        fn on_editor_needs_icons(&self) {
-            self.editor_needs_icons();
-        }
-
-        #[unsafe(method(onTileDropped:))]
-        fn on_tile_dropped(&self, id: u32) {
-            self.tile_dropped(id);
-        }
-
-        #[unsafe(method(onMoveWatchdog:))]
-        fn on_move_watchdog(&self, _timer: *mut AnyObject) {
-            self.check_move();
-        }
-
-        #[unsafe(method(onDividerPlaced:))]
-        fn on_divider_placed(&self, _timer: *mut AnyObject) {
-            self.divider_placed();
-        }
-
-        /// Чтение строки по таймеру.
-        #[unsafe(method(onBarTick:))]
-        fn on_bar_tick(&self, _timer: *mut AnyObject) {
-            if !self.ivars().hidden.get() {
-                self.request_read();
-            }
-        }
-
         #[unsafe(method(onOrderCheck:))]
         fn on_order_check(&self, _timer: *mut AnyObject) {
             self.check_order();
@@ -193,11 +150,6 @@ define_class!(
         #[unsafe(method(onOpenAccessibility:))]
         fn on_open_accessibility(&self, _sender: *mut AnyObject) {
             crate::permissions::open_accessibility_pane();
-        }
-
-        #[unsafe(method(onOpenScreenRecording:))]
-        fn on_open_screen_recording(&self, _sender: *mut AnyObject) {
-            crate::permissions::open_screen_recording_pane();
         }
 
         #[unsafe(method(onResetPermissions:))]
@@ -228,39 +180,94 @@ define_class!(
             self.mouse_moved();
         }
 
-        #[unsafe(method(onThemeChanged:))]
-        fn on_theme_changed(&self, _notification: &NSNotification) {
-            self.theme_changed();
-        }
-
-        #[unsafe(method(onAppActivated:))]
-        fn on_app_activated(&self, _notification: &NSNotification) {
-            self.app_activated();
-        }
-
-        /// Клик по копии в панели — нажимаем настоящую иконку там, где она спрятана.
-        #[unsafe(method(onCloneClick:))]
-        fn on_clone_click(&self, sender: &NSButton) {
-            crate::press::press(sender.tag() as u32);
-        }
-
         #[unsafe(method(onAutoCollapse:))]
         fn on_auto_collapse(&self, _timer: *mut AnyObject) {
             self.auto_collapse();
+        }
+
+        /// Клик по копии в панели: нажать настоящую иконку.
+        #[unsafe(method(onCloneClick:))]
+        fn on_clone_click(&self, sender: &NSButton) {
+            self.clone_clicked(sender.tag() as u32);
+        }
+
+        #[unsafe(method(onTileDropped:))]
+        fn on_tile_dropped(&self, _id: u32) {
+            self.tile_dropped();
+        }
+
+        #[unsafe(method(onEditorNeedsIcons))]
+        fn on_editor_needs_icons(&self) {
+            self.editor_needs_icons();
+        }
+
+        #[unsafe(method(onToggleShowPanel:))]
+        fn on_toggle_show_panel(&self, sender: &NSSwitch) {
+            self.show_panel_switched(sender.state() == objc2_app_kit::NSControlStateValueOn);
+        }
+
+        #[unsafe(method(onToggleAutomaticLayout:))]
+        fn on_toggle_automatic_layout(&self, sender: &NSSwitch) {
+            self.automatic_switched(sender.state() == objc2_app_kit::NSControlStateValueOn);
+        }
+
+        #[unsafe(method(onOpenScreenRecording:))]
+        fn on_open_screen_recording(&self, _sender: *mut AnyObject) {
+            crate::permissions::open_screen_recording_pane();
         }
     }
 );
 
 /// Выполняет `f` с контроллером на главном потоке: так фоновые потоки отдают ему результат.
 pub fn on_main(f: impl FnOnce(&Controller) + Send + 'static) {
-    DispatchQueue::main().exec_async(move || {
-        let mtm = MainThreadMarker::new().expect("main queue");
-        let Some(delegate) = NSApplication::sharedApplication(mtm).delegate() else { return };
+    DispatchQueue::main().exec_async(move || with_controller(f));
+}
+
+/// Как `on_main`, но ждёт, пока `f` выполнится. Только из фонового потока.
+pub fn on_main_wait(f: impl FnOnce(&Controller) + Send) {
+    DispatchQueue::main().exec_sync(move || with_controller(f));
+}
+
+fn with_controller(f: impl FnOnce(&Controller)) {
+    let mtm = MainThreadMarker::new().expect("main queue");
+    let Some(delegate) = NSApplication::sharedApplication(mtm).delegate() else { return };
+    let delegate: &AnyObject = delegate.as_ref();
+    if let Some(controller) = delegate.downcast_ref::<Controller>() {
+        f(controller);
+    }
+}
+
+/// Свои элементы строки: имя (autosave), левый край и ширина окна кнопки. Из фонового потока
+/// спрашивает главный и ждёт ответа.
+pub fn own_items() -> Vec<(&'static str, f64, f64)> {
+    let collect = |mtm: MainThreadMarker| -> Vec<(&'static str, f64, f64)> {
+        let Some(delegate) = NSApplication::sharedApplication(mtm).delegate() else { return Vec::new() };
         let delegate: &AnyObject = delegate.as_ref();
-        if let Some(controller) = delegate.downcast_ref::<Controller>() {
-            f(controller);
+        let Some(controller) = delegate.downcast_ref::<Controller>() else { return Vec::new() };
+        let mut items: Vec<(&'static str, Retained<NSStatusItem>)> = Vec::new();
+        if let Some(own) = controller.items() {
+            items.push((crate::status_bar::ANCHOR_AUTOSAVE, own.anchor));
+            items.push((crate::status_bar::SPACER_AUTOSAVE, own.spacer));
         }
+        items
+            .into_iter()
+            .filter_map(|(name, item)| {
+                let frame = item.button(mtm)?.window()?.frame();
+                Some((name, frame.origin.x, frame.size.width))
+            })
+            .collect()
+    };
+    if let Some(mtm) = MainThreadMarker::new() {
+        return collect(mtm);
+    }
+    let found = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let slot = std::sync::Arc::clone(&found);
+    DispatchQueue::main().exec_sync(move || {
+        let mtm = MainThreadMarker::new().expect("main queue");
+        *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = collect(mtm);
     });
+    let items = std::mem::take(&mut *found.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    items
 }
 
 impl Controller {
@@ -278,24 +285,23 @@ impl Controller {
             bad_reads: Cell::new(0),
             screens_changed: Cell::new(None),
             placement_done: Cell::new(false),
-            starting: Cell::new(false),
-            restore_on_start: Cell::new(false),
-            panel: RefCell::new(None),
-            bar_timer: RefCell::new(None),
             order_timer: RefCell::new(None),
             placement_timer: RefCell::new(None),
-            move_watchdog: RefCell::new(None),
             settings: RefCell::new(None),
             onboarding: RefCell::new(None),
-            divider: RefCell::new(None),
-            layout: RefCell::new(Layout::new(crate::settings::panel_order())),
-            divider_window: Cell::new(None),
-            anchor_window: Cell::new(None),
-            epoch: Cell::new(0),
-            moving: Cell::new(false),
-            own_move: RefCell::new(None),
-            mouse_taken: Cell::new(false),
             shroud: RefCell::new(None),
+            spill: RefCell::new(None),
+            panel: RefCell::new(None),
+            icons: RefCell::new(Vec::new()),
+            sections: RefCell::new(Sections::default()),
+            shot_apps: RefCell::new(Vec::new()),
+            reshoot: RefCell::new(Vec::new()),
+            grown: RefCell::new(Vec::new()),
+            kept: RefCell::new(None),
+            keys: RefCell::new(Vec::new()),
+            pictures: RefCell::new(HashMap::new()),
+            epoch: Cell::new(0),
+            reading: Cell::new(false),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -306,19 +312,10 @@ impl Controller {
         self.ivars().items.borrow().clone()
     }
 
-    /// Разделитель панели. Копия: заём отпущен до вызовов AppKit.
-    fn divider(&self) -> Option<Retained<NSStatusItem>> {
-        self.ivars().divider.borrow().clone()
-    }
-
     /// Правый край чёлки основного экрана, где живут иконки строки; без чёлки — `None`.
     fn notch_edge(&self) -> Option<f64> {
         let screens = NSScreen::screens(self.mtm());
         let area = screens.firstObject()?.auxiliaryTopRightArea();
         (area.size.width > 0.0).then_some(area.origin.x)
-    }
-
-    fn notch_right(&self) -> f64 {
-        self.notch_edge().unwrap_or(0.0)
     }
 }

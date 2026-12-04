@@ -10,7 +10,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol};
 use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSApplication, NSBox, NSBoxType, NSEvent, NSImage, NSImageView, NSLayoutConstraint, NSTextField,
+    NSApplication, NSBox, NSBoxType, NSColor, NSEvent, NSImage, NSImageView, NSLayoutConstraint, NSTextField,
     NSTitlePosition, NSView, NSWorkspace,
 };
 use objc2_foundation::{NSArray, NSNumber, NSPoint, NSRect, NSSize, NSString};
@@ -49,8 +49,6 @@ pub struct EditorIvars {
     height: OnceCell<Retained<NSLayoutConstraint>>,
     laid_out_width: Cell<f64>,
     drag: RefCell<Option<Drag>>,
-    /// Иконки переставляются в строке меню: брать плитки нельзя.
-    locked: Cell<bool>,
     metrics: EditorMetrics,
 }
 
@@ -91,9 +89,6 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
-            if self.ivars().locked.get() {
-                return;
-            }
             let point = self.location(event);
             let mut rows = self.ivars().rows.borrow_mut();
             let Some((row, position)) = rows.iter().enumerate().find_map(|(row, tiles)| {
@@ -166,7 +161,6 @@ impl EditorView {
             height: OnceCell::new(),
             laid_out_width: Cell::new(width),
             drag: RefCell::new(None),
-            locked: Cell::new(false),
             metrics: ui_style::editor_metrics(mtm),
         });
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, 0.0));
@@ -189,11 +183,6 @@ impl EditorView {
         let shots: Vec<(u32, Retained<NSImage>)> =
             ids.iter().map(|id| id.unsignedIntValue()).zip(images.iter()).collect();
         self.arrange(&shots, panel, main);
-    }
-
-    /// Плитки встают в порядке реестра: брошенная, но не перенесённая плитка возвращается.
-    pub fn show(&self, panel: &[u32], main: &[u32]) {
-        self.arrange(&[], panel, main);
     }
 
     /// Ряды по `panel` и `main` с картинками из `shots`; иконка без картинки и без плитки пропускается.
@@ -236,12 +225,7 @@ impl EditorView {
         self.ivars().drag.borrow().is_some()
     }
 
-    /// Пока иконки переставляются в строке меню, плитки не берутся.
-    pub fn set_locked(&self, locked: bool) {
-        self.ivars().locked.set(locked);
-    }
-
-    /// Брошенная плитка `id` сразу переставляет настоящую иконку.
+    /// Брошенная плитка `id` сразу меняет состав панели.
     fn send_to_strip(&self, id: u32) {
         if let Some(delegate) = NSApplication::sharedApplication(self.mtm()).delegate() {
             let delegate: &AnyObject = delegate.as_ref();
@@ -252,6 +236,7 @@ impl EditorView {
 
     fn make_tile(&self, id: u32, image: &NSImage) -> Tile {
         let view = NSImageView::imageViewWithImage(image, self.mtm());
+        view.setContentTintColor(Some(&NSColor::labelColor()));
         self.addSubview(&view);
         Tile { id, image: view }
     }

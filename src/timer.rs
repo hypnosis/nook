@@ -27,11 +27,6 @@ impl Drop for Timer {
     }
 }
 
-/// Разовый таймер без владельца: сработает и исчезнет сам.
-pub fn after(target: &AnyObject, delay: Duration, selector: Sel) {
-    schedule(target, delay, selector, false);
-}
-
 fn schedule(target: &AnyObject, interval: Duration, selector: Sel, repeats: bool) -> Retained<NSTimer> {
     // SAFETY: `target` отвечает на `selector` без аргументов или с таймером; NSTimer держит цель,
     // пока не погашен.

@@ -1,31 +1,30 @@
-//! Nook — пряталка лишних иконок в строке меню macOS 26 Tahoe.
+//! Nook — пряталка лишних иконок в строке меню macOS 27.
 //!
-//! Свёрнутая строка прячет всё левее `<`. Раскрытая показывает основной ряд, а иконки панели —
-//! в панели под строкой меню. Места своих элементов строки помнит macOS.
+//! Свёрнутая строка прячет всё левее `<`. Иконки панели показывает своя панель под строкой.
+//! Места своих элементов строки помнит macOS.
 
+mod agent;
 mod auto_collapse;
 mod bar;
 mod capture;
-mod click;
-mod controller;
-mod divider;
-mod editor;
 mod layout;
+mod shroud;
+mod controller;
 mod logging;
 mod login;
 mod menu;
-mod mover;
 mod onboarding;
 mod panel;
+mod editor;
 mod permissions;
-mod press;
 mod settings;
-mod shroud;
 mod status_bar;
 mod strings;
-mod theme;
+mod mask;
 mod timer;
+mod windows;
 mod tuning;
+mod visibility;
 mod ui_style;
 
 use objc2::rc::Retained;
@@ -43,7 +42,6 @@ fn main() {
 
     // Accessory: приложение-агент без иконки в Dock, живёт только в строке меню.
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    mover::allow_cursor_hiding_in_background();
 
     // Контроллер удерживается до конца программы — он владелец айтемов и делегат.
     let controller: Retained<Controller> = Controller::new(mtm);
