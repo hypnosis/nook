@@ -288,7 +288,7 @@ impl Controller {
         let mut pictures = self.ivars().pictures.borrow_mut();
         for (key, width, image) in shots {
             let size = NSSize::new(width, self.bar_height());
-            match crate::mask::mask(&image, size) {
+            match crate::mask::icon(&image, size) {
                 Some(mask) => {
                     pictures.insert(key, (mask, width));
                 }

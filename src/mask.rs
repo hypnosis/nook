@@ -1,5 +1,6 @@
-//! Снимок иконки из строки → одноцветная маска-шаблон. Цвет маске даёт macOS по теме:
-//! в светлой иконка чёрная, в тёмной белая, как в самой строке.
+//! Снимок иконки из строки → картинка без фона. Одноцветная иконка становится маской-шаблоном,
+//! цвет ей даёт macOS по теме: в светлой чёрная, в тёмной белая. Цветная остаётся в цвете,
+//! она одинакова в обеих темах.
 
 use std::ffi::c_void;
 
@@ -20,17 +21,25 @@ const SOLID_ALPHA: u8 = 128;
 /// Доля сплошных пикселей в крайнем ряду, с которой снимок — брак: иконка уже сдвигается
 /// или под ней подсветка, а не сама иконка.
 const EDGE_STRIPE: f64 = 0.5;
+/// Разница самого яркого и самого тусклого канала, с которой пиксель цветной.
+const COLOR_CHROMA: u8 = 60;
+/// Доля цветных пикселей среди сплошных, с которой иконка цветная.
+const COLOR_SHARE: f64 = 0.15;
 
-/// Маска иконки без фона строки. Брак — пустой снимок или полоса по верхнему или нижнему
-/// краю: тогда `None`, прежняя картинка остаётся.
-pub fn mask(image: &CGImage, size: NSSize) -> Option<Retained<NSImage>> {
+/// Иконка без фона строки. Брак — пустой снимок или полоса по верхнему или нижнему краю:
+/// тогда `None`, прежняя картинка остаётся.
+pub fn icon(image: &CGImage, size: NSSize) -> Option<Retained<NSImage>> {
     let mut pixels = Pixels::from_cg(image)?;
     pixels.remove_background()?;
     if pixels.is_empty() || pixels.has_edge_stripe() {
         return None;
     }
+    let template = !pixels.is_colored();
+    if template {
+        pixels.drop_color();
+    }
     let image = pixels.render(size)?;
-    image.setTemplate(true);
+    image.setTemplate(template);
     Some(image)
 }
 
@@ -66,7 +75,7 @@ impl Pixels {
         }
     }
 
-    /// Оставляет только прозрачность по самому сильному отличию канала от фона; цвет — чёрный.
+    /// Вычитает фон: прозрачность по самому сильному отличию канала от фона, цвет — без фона.
     fn remove_background(&mut self) -> Option<()> {
         if self.height < 3 || self.width < 3 {
             return None;
@@ -90,9 +99,34 @@ impl Pixels {
                 .zip(pixel.iter())
                 .map(|(back, value)| (f64::from(*value) - back).abs())
                 .fold(0.0, f64::max);
-            pixel.copy_from_slice(&[0, 0, 0, ((difference / BACKGROUND_SPREAD).min(1.0) * 255.0) as u8]);
+            let alpha = (difference / BACKGROUND_SPREAD).min(1.0);
+            for (channel, back) in pixel[..3].iter_mut().zip(background) {
+                *channel = (f64::from(*channel) - back * (1.0 - alpha)).clamp(0.0, 255.0 * alpha) as u8;
+            }
+            pixel[3] = (alpha * 255.0) as u8;
         }
         Some(())
+    }
+
+    /// Заметная доля сплошных пикселей заметно цветная.
+    fn is_colored(&self) -> bool {
+        let solid = self.data.chunks_exact(4).filter(|pixel| pixel[3] >= SOLID_ALPHA);
+        let (mut colored, mut total) = (0usize, 0usize);
+        for pixel in solid {
+            let unmultiply = |value: u8| (u32::from(value) * 255 / u32::from(pixel[3])).min(255);
+            let channels = pixel[..3].iter().map(|&value| unmultiply(value));
+            let (high, low) = channels.fold((0, 255), |(high, low), value| (high.max(value), low.min(value)));
+            colored += usize::from(high - low >= u32::from(COLOR_CHROMA));
+            total += 1;
+        }
+        total > 0 && colored as f64 >= total as f64 * COLOR_SHARE
+    }
+
+    /// Только прозрачность: цвет маске даёт macOS.
+    fn drop_color(&mut self) {
+        for pixel in self.data.chunks_exact_mut(4) {
+            pixel[..3].fill(0);
+        }
     }
 
     fn solid_in_row(&self, y: usize) -> usize {
@@ -120,20 +154,41 @@ impl Pixels {
 mod tests {
     use super::*;
 
-    /// Светлая полоса строки с тёмной иконкой в середине; `stripe` — сплошной нижний ряд.
-    fn bar(stripe: bool) -> Pixels {
+    /// Светлая полоса строки с иконкой цвета `color` в середине; `stripe` — сплошной нижний ряд.
+    fn bar_with(stripe: bool, color: [u8; 3]) -> Pixels {
         let (width, height) = (20, 12);
         let mut data = vec![230u8; width * height * 4];
         for y in 0..height {
             for x in 0..width {
                 let icon = (4..8).contains(&y) && (6..14).contains(&x);
                 let line = stripe && y == height - 1;
-                if icon || line {
+                if icon {
+                    data[(y * width + x) * 4..][..3].copy_from_slice(&color);
+                }
+                if line {
                     data[(y * width + x) * 4..][..3].copy_from_slice(&[20, 20, 20]);
                 }
             }
         }
         Pixels { data, width, height }
+    }
+
+    fn bar(stripe: bool) -> Pixels {
+        bar_with(stripe, [20, 20, 20])
+    }
+
+    #[test]
+    fn dark_icon_is_monochrome() {
+        let mut pixels = bar(false);
+        pixels.remove_background().unwrap();
+        assert!(!pixels.is_colored());
+    }
+
+    #[test]
+    fn red_icon_keeps_color() {
+        let mut pixels = bar_with(false, [220, 30, 30]);
+        pixels.remove_background().unwrap();
+        assert!(pixels.is_colored());
     }
 
     #[test]
