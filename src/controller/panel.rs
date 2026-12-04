@@ -202,6 +202,7 @@ impl Controller {
     /// сворачивании, ограничение по свёрнутой строке.
     pub(super) fn panel_before_collapse(&self, icons: &[IconWindow]) {
         self.next_epoch();
+        self.ivars().calm.borrow_mut().clear();
         if let Some(panel) = self.ivars().panel.borrow_mut().as_mut() {
             panel.hide();
         }
@@ -231,6 +232,11 @@ impl Controller {
         let (height, ids) = (self.bar_height(), self.shroud_ids());
         // Проявленное у `<` приложение подсвечено или открыто: снимок взял бы подсветку.
         let shoot = self.ivars().kept.borrow().is_none();
+        // Приложения панели снимает только проход снимков: в обычном чтении они видны лишь
+        // на ходу — их тащат, прячут или проявляют.
+        let panel_apps = if mode == Mode::Manual { crate::settings::panel_apps() } else { Vec::new() };
+        // Иконка, что только встала на место, ещё может долетать после переноса или появления.
+        let calm = self.ivars().calm.borrow().clone();
         thread::spawn(move || {
             if settle {
                 thread::sleep(BAR_SETTLE);
@@ -239,8 +245,10 @@ impl Controller {
             let anchor = icons.iter().find(|icon| icon.name == ANCHOR_AUTOSAVE).map_or(f64::MAX, |anchor| anchor.x);
             let missing: Vec<IconWindow> = icons
                 .iter()
-                .filter(|icon| app_of(icon).is_some() && icon.onscreen && icon.x < anchor)
+                .filter(|icon| icon.onscreen && icon.x < anchor)
+                .filter(|icon| app_of(icon).is_some_and(|app| !panel_apps.iter().any(|panel| panel == app)))
                 .filter(|icon| !known.iter().any(|(key, width)| *key == icon.key && *width == icon.width))
+                .filter(|icon| calm.iter().any(|(key, x, width)| *key == icon.key && *x == icon.x && *width == icon.width))
                 .cloned()
                 .collect();
             let missing = if shoot { missing } else { Vec::new() };
@@ -268,6 +276,8 @@ impl Controller {
         if !self.is_current(epoch) {
             return;
         }
+        *self.ivars().calm.borrow_mut() =
+            icons.iter().filter(|icon| icon.onscreen).map(|icon| (icon.key.clone(), icon.x, icon.width)).collect();
         let windows = crate::bar::BarWindows::from(icons);
         if self.judge_order(&windows) != crate::bar::Order::Ok {
             return;
@@ -290,6 +300,7 @@ impl Controller {
             let size = NSSize::new(width, self.bar_height());
             match crate::mask::icon(&image, size) {
                 Some(mask) => {
+                    log::debug!("панель: снимок {key} w={width} принят");
                     pictures.insert(key, (mask, width));
                 }
                 None => log::debug!("панель: снимок {key} в брак"),
@@ -665,15 +676,23 @@ fn running_bundles() -> Vec<String> {
     bundles
 }
 
-/// Снимки иконок `icons` одним снимком полосы.
+/// Кнопка мыши нажата: иконку могут тащить, а её место в Accessibility прежнее.
+fn mouse_pressed() -> bool {
+    objc2_app_kit::NSEvent::pressedMouseButtons() != 0
+}
+
+/// Снимки иконок `icons` одним снимком полосы. Пока нажата мышь — ничего.
 fn shoot_icons(icons: &[IconWindow], height: f64, ids: &ShroudIds) -> Vec<Shot> {
-    if icons.is_empty() || !crate::permissions::screen_recording_granted() {
+    if icons.is_empty() || !crate::permissions::screen_recording_granted() || mouse_pressed() {
         return Vec::new();
     }
     let left = icons.iter().map(|icon| icon.x).fold(f64::MAX, f64::min);
     let right = icons.iter().map(|icon| icon.x + icon.width).fold(f64::MIN, f64::max);
     let rect = CGRect::new(CGPoint::new(left, 0.0), CGSize::new(right - left, height));
     let Some(strip) = crate::capture::screen_rect(rect, ids) else { return Vec::new() };
+    for icon in icons {
+        log::debug!("панель: снимаю {} x={} w={}", icon.key, icon.x, icon.width);
+    }
     let scale = CGImage::width(Some(&strip)) as f64 / rect.size.width;
     icons
         .iter()
@@ -715,17 +734,22 @@ fn wait_revealed(key: &str) -> Option<IconWindow> {
     None
 }
 
-/// Снимки только тех иконок, что за время снимка не сдвинулись: снятая на ходу иконка
-/// вырезается криво.
+/// Снимки только тех иконок, что за время снимка не сдвинулись и не тащились мышью: снятая
+/// на ходу иконка вырезается криво.
 fn still_shots(shots: Vec<Shot>, shown: &[IconWindow]) -> Vec<Shot> {
+    if !shots.is_empty() && mouse_pressed() {
+        log::debug!("панель: мышь нажата во время снимка — в брак");
+        return Vec::new();
+    }
     let after = agent::icon_layout();
-    shots
-        .into_iter()
-        .filter(|(key, ..)| {
-            let place = |icons: &[IconWindow]| icons.iter().find(|icon| icon.key == *key).map(|icon| (icon.x, icon.width));
-            place(shown).is_some() && place(shown) == place(&after)
-        })
-        .collect()
+    let moved = |key: &str| {
+        let place = |icons: &[IconWindow]| icons.iter().find(|icon| icon.key == key).map(|icon| (icon.x, icon.width));
+        place(shown).is_none() || place(shown) != place(&after)
+    };
+    for (key, ..) in shots.iter().filter(|(key, ..)| moved(key)) {
+        log::debug!("панель: снимок {key} сдвинулся — в брак");
+    }
+    shots.into_iter().filter(|(key, ..)| !moved(key)).collect()
 }
 
 /// Нажимает настоящую иконку с ключом `key` и ждёт, пока закроется её окно. Путь авто: иконка

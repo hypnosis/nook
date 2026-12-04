@@ -82,6 +82,8 @@ pub struct ControllerIvars {
     shot_apps: RefCell<Vec<String>>,
     /// Приложения, снятые на ходу: снимутся заново при следующем раскрытии.
     reshoot: RefCell<Vec<String>>,
+    /// Места нарисованных иконок в прошлом чтении строки: снимается только иконка, что стояла там же.
+    calm: RefCell<Vec<(String, f64, f64)>>,
     /// Список ограничения раскрытой строки: растёт, пока строка раскрыта.
     grown: RefCell<Vec<String>>,
     /// Приложение, оставленное у `<`: нажатие через Accessibility его не открыло.
@@ -296,6 +298,7 @@ impl Controller {
             sections: RefCell::new(Sections::default()),
             shot_apps: RefCell::new(Vec::new()),
             reshoot: RefCell::new(Vec::new()),
+            calm: RefCell::new(Vec::new()),
             grown: RefCell::new(Vec::new()),
             kept: RefCell::new(None),
             keys: RefCell::new(Vec::new()),
