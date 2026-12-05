@@ -90,7 +90,7 @@ impl Kept {
 type ShroudIds = [u32; 2];
 
 /// Снимок иконки: ключ, ширина и картинка.
-type Shot = (String, f64, CFRetained<CGImage>);
+type Shot = (String, NSSize, CFRetained<CGImage>);
 
 impl Controller {
     fn mode(&self) -> Mode {
@@ -252,7 +252,7 @@ impl Controller {
                 .cloned()
                 .collect();
             let missing = if shoot { missing } else { Vec::new() };
-            let mut shots = still_shots(shoot_icons(&missing, height, &ids), &missing);
+            let mut shots = still_shots(shoot_icons(&missing, &ids), &missing);
             if shoot && mode == Mode::Auto {
                 let hidden: Vec<String> = icons
                     .iter()
@@ -296,12 +296,11 @@ impl Controller {
 
     fn keep_shots(&self, shots: Vec<Shot>) {
         let mut pictures = self.ivars().pictures.borrow_mut();
-        for (key, width, image) in shots {
-            let size = NSSize::new(width, self.bar_height());
+        for (key, size, image) in shots {
             match crate::mask::icon(&image, size) {
                 Some(mask) => {
-                    log::debug!("панель: снимок {key} w={width} принят");
-                    pictures.insert(key, (mask, width));
+                    log::debug!("панель: снимок {key} {}×{} принят", size.width, size.height);
+                    pictures.insert(key, (mask, size.width));
                 }
                 None => log::debug!("панель: снимок {key} в брак"),
             }
@@ -528,7 +527,7 @@ impl Controller {
         }
         self.ivars().shot_apps.borrow_mut().extend(lacking.iter().cloned());
         let strip = self.panel_strip();
-        let (ids, height, epoch) = (self.shroud_ids(), self.bar_height(), self.ivars().epoch.get());
+        let (ids, epoch) = (self.shroud_ids(), self.ivars().epoch.get());
         log::debug!("панель: проход снимков {lacking:?}");
         thread::spawn(move || {
             let cover = strip.and_then(|rect| crate::capture::screen_rect(rect, &ids).map(|image| (image, rect)));
@@ -545,7 +544,7 @@ impl Controller {
                 .filter(|icon| icon.onscreen && app_of(icon).is_some_and(|app| lacking.iter().any(|wanted| wanted == app)))
                 .cloned()
                 .collect();
-            let shots = still_shots(shoot_icons(&shown, height, &ids), &shown);
+            let shots = still_shots(shoot_icons(&shown, &ids), &shown);
             // Иконка была, но сдвинулась во время снимка: приложение снимется при следующем
             // раскрытии. Приложение без иконки в строке больше не снимается.
             let moved: Vec<String> = shown
@@ -681,11 +680,16 @@ fn mouse_pressed() -> bool {
     objc2_app_kit::NSEvent::pressedMouseButtons() != 0
 }
 
-/// Снимки иконок `icons` одним снимком полосы. Пока нажата мышь — ничего.
-fn shoot_icons(icons: &[IconWindow], height: f64, ids: &ShroudIds) -> Vec<Shot> {
+/// Снимки иконок `icons` одним снимком полосы высотой строки, как её рисует MenuBarAgent.
+/// Пока нажата мышь или высота не прочиталась — ничего: другая высота захватит край под строкой.
+fn shoot_icons(icons: &[IconWindow], ids: &ShroudIds) -> Vec<Shot> {
     if icons.is_empty() || !crate::permissions::screen_recording_granted() || mouse_pressed() {
         return Vec::new();
     }
+    let Some(height) = agent::bar_height() else {
+        log::debug!("панель: высота строки не прочиталась — снимок позже");
+        return Vec::new();
+    };
     let left = icons.iter().map(|icon| icon.x).fold(f64::MAX, f64::min);
     let right = icons.iter().map(|icon| icon.x + icon.width).fold(f64::MIN, f64::max);
     let rect = CGRect::new(CGPoint::new(left, 0.0), CGSize::new(right - left, height));
@@ -702,7 +706,7 @@ fn shoot_icons(icons: &[IconWindow], height: f64, ids: &ShroudIds) -> Vec<Shot> 
                 CGSize::new((icon.width * scale).round(), (height * scale).round()),
             );
             let image = CGImage::with_image_in_rect(Some(&strip), part)?;
-            Some((icon.key.clone(), icon.width, image))
+            Some((icon.key.clone(), NSSize::new(icon.width, height), image))
         })
         .collect()
 }
@@ -783,7 +787,7 @@ fn shoot_behind_overflow(keys: &[String], height: f64, ids: &ShroudIds) -> Vec<S
         let shown: Vec<IconWindow> =
             icons.iter().filter(|icon| icon.onscreen && keys.contains(&icon.key)).cloned().collect();
         log::debug!("панель: снимаю из-за `»` {}", shown.len());
-        still_shots(shoot_icons(&shown, height, ids), &shown)
+        still_shots(shoot_icons(&shown, ids), &shown)
     })
     .unwrap_or_default()
 }

@@ -14,8 +14,8 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::NSSize;
 
-/// Отличие канала от фона строки, с которого пиксель иконки становится непрозрачным.
-const BACKGROUND_SPREAD: f64 = 90.0;
+/// Наименьший контраст иконки с фоном: слабее — шум фона, а не иконка.
+const MIN_CONTRAST: f64 = 60.0;
 /// Пиксель с такой непрозрачностью считается частью иконки.
 const SOLID_ALPHA: u8 = 128;
 /// Доля сплошных пикселей в крайнем ряду, с которой снимок — брак: иконка уже сдвигается
@@ -75,7 +75,8 @@ impl Pixels {
         }
     }
 
-    /// Вычитает фон: прозрачность по самому сильному отличию канала от фона, цвет — без фона.
+    /// Вычитает фон: прозрачность — отличие пикселя от фона в долях полного контраста иконки,
+    /// так края сглаживания остаются полупрозрачными, как в строке. Цвет — без фона.
     fn remove_background(&mut self) -> Option<()> {
         if self.height < 3 || self.width < 3 {
             return None;
@@ -93,13 +94,12 @@ impl Pixels {
             count += 1.0;
         }
         background.iter_mut().for_each(|sum| *sum /= count);
+        let difference = |pixel: &[u8]| {
+            background.iter().zip(pixel).map(|(back, value)| (f64::from(*value) - back).abs()).fold(0.0, f64::max)
+        };
+        let contrast = self.data.chunks_exact(4).map(difference).fold(MIN_CONTRAST, f64::max);
         for pixel in self.data.chunks_exact_mut(4) {
-            let difference = background
-                .iter()
-                .zip(pixel.iter())
-                .map(|(back, value)| (f64::from(*value) - back).abs())
-                .fold(0.0, f64::max);
-            let alpha = (difference / BACKGROUND_SPREAD).min(1.0);
+            let alpha = (difference(pixel) / contrast).min(1.0);
             for (channel, back) in pixel[..3].iter_mut().zip(background) {
                 *channel = (f64::from(*channel) - back * (1.0 - alpha)).clamp(0.0, 255.0 * alpha) as u8;
             }
@@ -199,6 +199,16 @@ mod tests {
         assert!(!pixels.has_edge_stripe());
         assert_eq!(pixels.solid_in_row(5), 8);
         assert_eq!(pixels.solid_in_row(0), 0);
+    }
+
+    #[test]
+    fn edge_keeps_partial_alpha() {
+        let mut pixels = bar(false);
+        // Край сглаживания: пиксель на полпути между фоном и иконкой.
+        pixels.data[(5 * 20 + 5) * 4..][..3].copy_from_slice(&[125, 125, 125]);
+        pixels.remove_background().unwrap();
+        let alpha = pixels.data[(5 * 20 + 5) * 4 + 3];
+        assert!((110..=145).contains(&alpha), "alpha {alpha}");
     }
 
     #[test]
