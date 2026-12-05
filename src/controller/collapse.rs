@@ -26,25 +26,26 @@ impl Controller {
         }
     }
 
-    /// Таймер коллапса дожил: мышь была вне полосы `COLLAPSE_DELAY`. Мышь снова в строке — нет.
+    /// Таймер коллапса дожил: мышь была вне полосы `COLLAPSE_DELAY`. Мышь снова в строке или над
+    /// панелью, или в редакторе работают — нет. Пока идёт нажатие копии или открыто меню
+    /// проявленного приложения, сворачивание откладывается на тот же срок.
     pub(super) fn auto_collapse(&self) {
         self.ivars().collapse_timer.borrow_mut().take();
-        if self.ivars().hidden.get() {
+        if self.ivars().hidden.get() || self.keeps_expanded() {
             return;
         }
-        if self.keeps_expanded() {
+        if super::panel::is_busy() || self.kept_menu_open() {
+            self.arm_collapse_timer();
             return;
         }
         self.toggle();
     }
 
-    /// Строку держит раскрытой мышь на строке или панели, нажатие копии и открытый редактор.
+    /// Строку держит мышь на строке или панели и работа в редакторе: окно настроек активно.
     fn keeps_expanded(&self) -> bool {
         auto_collapse::mouse_in_menu_bar_strip(self.mtm())
             || self.mouse_on_panel()
-            || super::panel::is_busy()
-            || self.kept_menu_open()
-            || self.ivars().settings.borrow().as_ref().is_some_and(|settings| settings.is_layout_shown())
+            || self.ivars().settings.borrow().as_ref().is_some_and(|settings| settings.is_layout_active())
     }
 
     /// Переключает видимость зоны слева от якоря — с проверкой порядка.
