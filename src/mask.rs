@@ -16,6 +16,14 @@ use objc2_foundation::NSSize;
 
 /// Наименьший контраст иконки с фоном: слабее — шум фона, а не иконка.
 const MIN_CONTRAST: f64 = 60.0;
+/// Доля контраста иконки, ниже которой отличие от фона — край плашки или шум, а не иконка.
+const NOISE_SHARE: f64 = 0.2;
+/// Доля ячейки, с которой цвет — фон (строка или плашка), а не иконка.
+const BACKGROUND_SHARE: f64 = 0.05;
+/// Наибольшее отличие плашки от строки в долях контраста иконки: дальше — уже иконка.
+const PLATE_SHARE: f64 = 0.4;
+/// Сколько младших битов канала отбросить, сводя близкие цвета в один при поиске фона.
+const BIN_SHIFT: u8 = 3;
 /// Пиксель с такой непрозрачностью считается частью иконки.
 const SOLID_ALPHA: u8 = 128;
 /// Доля сплошных пикселей в крайнем ряду, с которой снимок — брак: иконка уже сдвигается
@@ -81,25 +89,44 @@ impl Pixels {
         if self.height < 3 || self.width < 3 {
             return None;
         }
-        // Фон — верхний ряд и крайние столбцы: под нижним краем строки может быть чужое окно.
-        let (width, height) = (self.width, self.height);
-        let column = move |x: usize| (0..height).map(move |y| (y * width + x) * 4);
-        let starts = (0..width).map(|x| x * 4).chain(column(0)).chain(column(width - 1));
-        let mut background = [0.0f64; 3];
-        let mut count = 0.0;
-        for start in starts {
-            for (sum, value) in background.iter_mut().zip(&self.data[start..start + 3]) {
-                *sum += f64::from(*value);
-            }
-            count += 1.0;
+        // Фон — цвета, которыми залиты заметные части ячейки: строка и плашка подсветки под
+        // иконкой. Каждый пиксель сравнивается с ближайшим из них.
+        let mut bins: std::collections::HashMap<[u8; 3], (usize, [f64; 3])> = std::collections::HashMap::new();
+        for pixel in self.data.chunks_exact(4) {
+            let entry = bins.entry([pixel[0] >> BIN_SHIFT, pixel[1] >> BIN_SHIFT, pixel[2] >> BIN_SHIFT]).or_default();
+            entry.0 += 1;
+            entry.1.iter_mut().zip(&pixel[..3]).for_each(|(sum, value)| *sum += f64::from(*value));
         }
-        background.iter_mut().for_each(|sum| *sum /= count);
-        let difference = |pixel: &[u8]| {
-            background.iter().zip(pixel).map(|(back, value)| (f64::from(*value) - back).abs()).fold(0.0, f64::max)
+        let total = (self.width * self.height) as f64;
+        let mean = |(count, sums): &(usize, [f64; 3])| sums.map(|sum| sum / *count as f64);
+        let distance = |back: &[f64; 3], pixel: &[f64; 3]| {
+            back.iter().zip(pixel).map(|(back, value)| (value - back).abs()).fold(0.0, f64::max)
         };
-        let contrast = self.data.chunks_exact(4).map(difference).fold(MIN_CONTRAST, f64::max);
+        let primary = mean(bins.values().max_by_key(|(count, _)| *count)?);
+        let pixel_of = |pixel: &[u8]| [f64::from(pixel[0]), f64::from(pixel[1]), f64::from(pixel[2])];
+        let full = self.data.chunks_exact(4).map(|pixel| distance(&primary, &pixel_of(pixel))).fold(MIN_CONTRAST, f64::max);
+        // Плашка — большой участок, близкий к строке; иконка от строки далеко, даже сплошная.
+        let backgrounds: Vec<[f64; 3]> = bins
+            .values()
+            .filter(|(count, _)| *count as f64 >= total * BACKGROUND_SHARE)
+            .map(mean)
+            .filter(|back| distance(&primary, back) < full * PLATE_SHARE)
+            .chain([primary])
+            .collect();
+        let nearest = |pixel: &[u8]| {
+            let pixel = pixel_of(pixel);
+            backgrounds
+                .iter()
+                .map(|back| (distance(back, &pixel), *back))
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .unwrap_or((0.0, primary))
+        };
+        let contrast = self.data.chunks_exact(4).map(|pixel| nearest(pixel).0).fold(MIN_CONTRAST, f64::max);
         for pixel in self.data.chunks_exact_mut(4) {
-            let alpha = (difference(pixel) / contrast).min(1.0);
+            let (difference, background) = nearest(pixel);
+            // Слабое отличие — край плашки или шум строки, а не иконка.
+            let share = (difference / contrast).min(1.0);
+            let alpha = if share < NOISE_SHARE { 0.0 } else { share };
             for (channel, back) in pixel[..3].iter_mut().zip(background) {
                 *channel = (f64::from(*channel) - back * (1.0 - alpha)).clamp(0.0, 255.0 * alpha) as u8;
             }
@@ -216,6 +243,24 @@ mod tests {
         let mut pixels = bar(true);
         pixels.remove_background().unwrap();
         assert!(pixels.has_edge_stripe());
+    }
+
+    /// Плашка подсветки под иконкой: темнее строки, не доходит до верхних и нижних рядов.
+    #[test]
+    fn plate_under_icon_is_background() {
+        let mut pixels = bar(false);
+        for y in 2..10 {
+            for x in 1..19 {
+                let pixel = &mut pixels.data[(y * 20 + x) * 4..][..3];
+                if pixel[0] == 230 {
+                    pixel.copy_from_slice(&[200, 200, 200]);
+                }
+            }
+        }
+        pixels.remove_background().unwrap();
+        assert_eq!(pixels.solid_in_row(5), 8, "только иконка");
+        assert_eq!(pixels.solid_in_row(3), 0, "плашка — фон");
+        assert!((0..20 * 12).all(|i| i / 20 == 5 || i / 20 == 4 || i / 20 == 6 || i / 20 == 7 || pixels.data[i * 4 + 3] == 0), "края плашки не остаются");
     }
 
     #[test]

@@ -49,8 +49,10 @@ pub const SHOT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Опрос и таймауты окна, открытого кликом по копии.
 pub const MENU_POLL: Duration = Duration::from_millis(50);
-/// Сколько ждать меню после нажатия через Accessibility.
+/// Сколько ждать, пока нажатие копии что-то откроет.
 pub const PRESS_APPEAR_TIMEOUT: Duration = Duration::from_millis(800);
+/// Пауза между нажатием и отпусканием настоящего клика по иконке.
+pub const CLICK_HOLD: Duration = Duration::from_millis(15);
 /// Сколько ждать, пока проявленная иконка нарисуется у `<`.
 pub const REVEAL_TIMEOUT: Duration = Duration::from_millis(1500);
 pub const MENU_MAX_OPEN: Duration = Duration::from_secs(120);

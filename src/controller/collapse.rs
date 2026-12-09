@@ -5,6 +5,7 @@ use objc2::runtime::AnyObject;
 use objc2::{sel, DefinedClass, MainThreadOnly, Message};
 use objc2_app_kit::NSScreen;
 
+use super::state::{self, Bar, Effect, Event};
 use super::Controller;
 use crate::auto_collapse::{self, MouseMonitor};
 use crate::bar::{BarWindows, Order};
@@ -16,7 +17,7 @@ impl Controller {
     /// Движение мыши (от монитора). Работает только когда иконки показаны.
     /// Мышь в полосе строки меню → гасим таймер коллапса. Мышь ушла → взводим.
     pub(super) fn mouse_moved(&self) {
-        if self.ivars().hidden.get() {
+        if self.collapsed() {
             return; // показывать нечего — следить незачем
         }
         if self.keeps_expanded() {
@@ -27,18 +28,18 @@ impl Controller {
     }
 
     /// Таймер коллапса дожил: мышь была вне полосы `COLLAPSE_DELAY`. Мышь снова в строке или над
-    /// панелью, или в редакторе работают — нет. Пока идёт нажатие копии или открыто меню
-    /// проявленного приложения, сворачивание откладывается на тот же срок.
+    /// панелью, или в редакторе работают — нет. Открыто меню оставленного у `<` приложения —
+    /// таймер ждёт ещё срок.
     pub(super) fn auto_collapse(&self) {
         self.ivars().collapse_timer.borrow_mut().take();
-        if self.ivars().hidden.get() || self.keeps_expanded() {
+        if self.collapsed() || self.keeps_expanded() {
             return;
         }
-        if super::panel::is_busy() || self.kept_menu_open() {
+        if self.kept_menu_open() {
             self.arm_collapse_timer();
             return;
         }
-        self.toggle();
+        self.dispatch(Event::Timer);
     }
 
     /// Строку держит мышь на строке или панели и работа в редакторе: окно настроек активно.
@@ -48,65 +49,77 @@ impl Controller {
             || self.ivars().settings.borrow().as_ref().is_some_and(|settings| settings.is_layout_active())
     }
 
-    /// Переключает видимость зоны слева от якоря — с проверкой порядка.
-    pub(super) fn toggle(&self) {
-        let Some(items) = self.items() else {
-            log::debug!("toggle: айтемы ещё не созданы — игнор");
-            return;
-        };
+    /// Строка свёрнута.
+    pub(super) fn collapsed(&self) -> bool {
+        self.ivars().bar.get() == Bar::Collapsed
+    }
 
-        let going_to_hide = !self.ivars().hidden.get();
+    /// Идёт нажатие копии или проход снимков: они держат ограничение.
+    pub(super) fn busy(&self) -> bool {
+        self.ivars().bar.get().busy()
+    }
 
-        // Прячем только при целом порядке. `<` спрятан macOS или ещё не размещён — ждём.
-        // Пока открыто окно нажатой копии или идёт проход снимков, строка свернётся после них.
-        if going_to_hide && super::panel::is_busy() {
-            log::debug!("строка: занято — сверну, как только освободится");
-            super::panel::collapse_when_free();
+    /// Единственный вход в машину состояний строки. Общие действия исполняет сам; начало
+    /// нажатия, прохода снимков и оставление у `<` возвращает вызвавшему — у него их данные.
+    pub(super) fn dispatch(&self, event: Event) -> Effect {
+        let before = self.ivars().bar.get();
+        let (bar, effect) = state::next(before, event);
+        log::debug!("строка: {event:?}: {before:?} → {bar:?}, {effect:?}");
+        self.ivars().bar.set(bar);
+        match effect {
+            Effect::Expand => self.expand(),
+            Effect::Collapse => self.collapse(),
+            Effect::StopPress => super::panel::stop_press(),
+            Effect::RearmTimer => self.arm_collapse_timer(),
+            Effect::None | Effect::StartPress | Effect::StartShoot | Effect::Keep => {}
+        }
+        effect
+    }
+
+    /// Раскрывает строку.
+    pub(super) fn expand(&self) {
+        let Some(items) = self.items() else { return };
+        self.ivars().bar.set(Bar::Expanded);
+        log::debug!("строка: раскрываю");
+        items.spacer.setLength(NARROW_ITEM_WIDTH);
+        status_bar::set_anchor_symbol(&items, self.mtm(), ANCHOR_SYMBOL_SHOWN);
+        self.panel_after_expand();
+        self.stay_expanded();
+    }
+
+    /// Сворачивает строку при целом порядке. `<` спрятан macOS, ещё не размещён или порядок
+    /// нарушен — строка остаётся раскрытой и под присмотром.
+    pub(super) fn collapse(&self) {
+        let Some(items) = self.items() else { return };
+        let windows = BarWindows::now();
+        let (order, coords) = crate::bar::nook_order(&windows, self.notch_edge(), super::panel::uses_spacer());
+        if matches!(order, Order::Hidden | Order::Unknown) {
+            log::debug!("строка: не сворачиваю, {order:?} — {coords}");
+            self.stay_expanded();
             return;
         }
-        let windows = going_to_hide.then(BarWindows::now);
-        if let Some(windows) = &windows {
-            let (order, coords) = crate::bar::nook_order(windows, self.notch_edge(), super::panel::uses_spacer());
-            if matches!(order, Order::Hidden | Order::Unknown) {
-                log::debug!("строка: не сворачиваю, {order:?} — {coords}");
-                return;
-            }
-            if order != Order::Ok || self.ivars().blocked.get() {
-                self.show_blocked(order, &coords);
-                return;
-            }
+        if order != Order::Ok || self.ivars().blocked.get() {
+            self.show_blocked(order, &coords);
+            self.stay_expanded();
+            return;
         }
-
-        self.ivars().hidden.set(going_to_hide);
+        self.ivars().bar.set(Bar::Collapsed);
         // С ограничением видимости спейсера в строке нет: прячет macOS по списку.
-        let (spacer_width, anchor_symbol) = if going_to_hide && super::panel::uses_spacer() {
-            (self.hidden_width(), ANCHOR_SYMBOL_HIDDEN)
-        } else if going_to_hide {
-            (NARROW_ITEM_WIDTH, ANCHOR_SYMBOL_HIDDEN)
-        } else {
-            (NARROW_ITEM_WIDTH, ANCHOR_SYMBOL_SHOWN)
-        };
-
-        log::debug!("строка: {}", if going_to_hide { "сворачиваю" } else { "раскрываю" });
-        if let Some(windows) = &windows {
-            self.panel_before_collapse(windows.icons());
-        }
+        let spacer_width = if super::panel::uses_spacer() { self.hidden_width() } else { NARROW_ITEM_WIDTH };
+        log::debug!("строка: сворачиваю");
+        self.panel_before_collapse(windows.icons());
         items.spacer.setLength(spacer_width);
-        status_bar::set_anchor_symbol(&items, self.mtm(), anchor_symbol);
-        if !going_to_hide {
-            self.panel_after_expand();
-        }
-
-        // Смена состояния гасит взведённый таймер коллапса.
+        status_bar::set_anchor_symbol(&items, self.mtm(), ANCHOR_SYMBOL_HIDDEN);
         self.cancel_collapse_timer();
-        // Показали → следим за мышью (для автосворачивания). Скрыли → перестаём.
-        if going_to_hide {
-            self.stop_mouse_watch();
-        } else {
-            self.start_mouse_watch();
-        }
-        // Сторож нужен, пока строка раскрыта: перед сворачиванием порядок проверяет сам `toggle`.
-        self.watch_order(!going_to_hide && self.ivars().placement_done.get());
+        self.stop_mouse_watch();
+        self.watch_order(false);
+    }
+
+    /// Строка раскрыта: следим за мышью (автосворачивание) и порядком.
+    fn stay_expanded(&self) {
+        self.cancel_collapse_timer();
+        self.start_mouse_watch();
+        self.watch_order(self.ivars().placement_done.get());
     }
 
     /// Запускает монитор мыши, если ещё не запущен.
@@ -132,7 +145,7 @@ impl Controller {
 
     /// Взводит таймер коллапса (мышь ушла из полосы). Через COLLAPSE_DELAY
     /// сработает onAutoCollapse: и свернёт, если мышь не вернулась.
-    fn arm_collapse_timer(&self) {
+    pub(super) fn arm_collapse_timer(&self) {
         let timer = Timer::once(self.as_ref(), COLLAPSE_DELAY, sel!(onAutoCollapse:));
         *self.ivars().collapse_timer.borrow_mut() = Some(timer);
     }
@@ -140,8 +153,8 @@ impl Controller {
     /// Показывает знак блокировки на якоре и оставляет всё как есть.
     /// Порядок нарушен: спейсер узкий, иконки раскрыты, на якоре ⚠.
     pub(super) fn show_blocked(&self, order: Order, coords: &str) {
-        if self.ivars().hidden.get() {
-            self.toggle();
+        if self.collapsed() {
+            self.expand();
         }
         let Some(items) = self.items() else { return };
         items.spacer.setLength(NARROW_ITEM_WIDTH);

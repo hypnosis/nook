@@ -22,7 +22,7 @@ impl Controller {
         if event_type == Some(NSEventType::RightMouseUp) {
             self.show_menu(sender);
         } else {
-            self.toggle();
+            self.dispatch(super::state::Event::AnchorClick);
         }
     }
 

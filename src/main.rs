@@ -13,6 +13,7 @@ mod controller;
 mod logging;
 mod login;
 mod menu;
+mod mouse;
 mod onboarding;
 mod panel;
 mod editor;

@@ -35,17 +35,18 @@ use crate::tuning::ITEM_MAX_RETRIES;
 mod collapse;
 mod panel;
 mod startup;
+mod state;
 mod ui;
 mod watchdog;
 
 /// Внутреннее состояние.
-/// - `items` появляются после запуска. `hidden`: текущий режим.
+/// - `items` появляются после запуска. `bar`: состояние строки.
 /// - `monitor` следит за мышью, пока иконки показаны (для автосворачивания).
 /// - `collapse_timer` — взведённый таймер коллапса (мышь ушла из полосы).
 /// - `lang` — язык интерфейса, определён один раз на старте.
 pub struct ControllerIvars {
     items: RefCell<Option<StatusItems>>,
-    hidden: Cell<bool>,
+    bar: Cell<state::Bar>,
     monitor: RefCell<Option<MouseMonitor>>,
     collapse_timer: RefCell<Option<Timer>>,
     lang: Lang,
@@ -96,6 +97,8 @@ pub struct ControllerIvars {
     epoch: Cell<u64>,
     /// Фоновое чтение строки уже идёт.
     reading: Cell<bool>,
+    /// Пока шло чтение, строка раскрылась заново: по его концу прочитать ещё раз, дав строке встать.
+    reread: Cell<bool>,
 }
 
 define_class!(
@@ -276,7 +279,7 @@ impl Controller {
     pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = mtm.alloc().set_ivars(ControllerIvars {
             items: RefCell::new(None),
-            hidden: Cell::new(false),
+            bar: Cell::new(state::Bar::Expanded),
             monitor: RefCell::new(None),
             collapse_timer: RefCell::new(None),
             lang: strings::detect(),
@@ -305,6 +308,7 @@ impl Controller {
             pictures: RefCell::new(HashMap::new()),
             epoch: Cell::new(0),
             reading: Cell::new(false),
+            reread: Cell::new(false),
         });
         unsafe { msg_send![super(this), init] }
     }

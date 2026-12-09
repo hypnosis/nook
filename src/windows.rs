@@ -9,12 +9,37 @@ use objc2_foundation::{ns_string, NSArray, NSDictionary, NSNumber, NSString};
 
 /// Окна процесса `pid` над обычными на экране: меню и всплывающие окна его иконки.
 pub fn menu_windows_of(pid: i32) -> Vec<u32> {
+    windows_of(pid, |layer| layer > 0)
+}
+
+/// Уровень окон всплывающих меню: такое меню закрывается кликом мимо само.
+const POPUP_MENU_LAYER: i32 = 101;
+
+/// Всплывающие меню процесса `pid` на экране.
+pub fn popup_menus_of(pid: i32) -> Vec<u32> {
+    windows_of(pid, |layer| layer == POPUP_MENU_LAYER)
+}
+
+/// Всплывающие окна процесса `pid` над обычными, кроме меню: popover и похожие. Клик мимо их
+/// не всегда закрывает.
+pub fn popovers_of(pid: i32) -> Vec<u32> {
+    windows_of(pid, |layer| layer > 0 && layer != POPUP_MENU_LAYER)
+}
+
+/// Обычные окна процесса `pid` на экране: окна, которые приложение открывает как программа.
+pub fn app_windows_of(pid: i32) -> Vec<u32> {
+    windows_of(pid, |layer| layer == 0)
+}
+
+fn windows_of(pid: i32, layer_fits: impl Fn(i32) -> bool) -> Vec<u32> {
     let Some(list) = window_list(CGWindowListOption::OptionOnScreenOnly, kCGNullWindowID) else {
         return Vec::new();
     };
     list.iter()
         .filter(|info| number(info, ns_string!("kCGWindowOwnerPID")).is_some_and(|owner| owner.intValue() == pid))
-        .filter(|info| number(info, ns_string!("kCGWindowLayer")).is_some_and(|layer| layer.intValue() > 0))
+        .filter(|info| number(info, ns_string!("kCGWindowLayer")).is_some_and(|layer| layer_fits(layer.intValue())))
+        // Закрытое окно приложение может держать на экране прозрачным и потом открыть тот же номер.
+        .filter(|info| number(info, ns_string!("kCGWindowAlpha")).is_some_and(|alpha| alpha.doubleValue() > 0.0))
         .filter_map(|info| number(&info, ns_string!("kCGWindowNumber")).map(|n| n.unsignedIntValue()))
         .collect()
 }

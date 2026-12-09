@@ -27,6 +27,7 @@ const SHOW_PANEL_KEY: &str = "showPanel";
 const AUTOMATIC_LAYOUT_KEY: &str = "automaticLayout";
 const DEBUG_LOG_KEY: &str = "debugLog";
 const PANEL_APPS_KEY: &str = "panelApps";
+const CLICK_APPS_KEY: &str = "clickApps";
 const LAYOUT_PANE: usize = 1;
 
 // HARDCODE: размеры окна настроек; вынести в конфиг позже.
@@ -49,14 +50,31 @@ const SIDEBAR_ROW_INSET: f64 = 4.0;
 
 /// Приложения панели (bundle id) в порядке панели, вместе с закрытыми.
 pub fn panel_apps() -> Vec<String> {
-    let list = NSUserDefaults::standardUserDefaults().stringArrayForKey(&NSString::from_str(PANEL_APPS_KEY));
-    list.map(|list| list.iter().map(|app| app.to_string()).collect()).unwrap_or_default()
+    string_list(PANEL_APPS_KEY)
 }
 
 pub fn set_panel_apps(apps: &[String]) {
-    let names: Vec<Retained<NSString>> = apps.iter().map(|app| NSString::from_str(app)).collect();
+    set_string_list(PANEL_APPS_KEY, apps);
+}
+
+/// Приложения, которые открываются только настоящим кликом: Accessibility их не открывает.
+pub fn click_apps() -> Vec<String> {
+    string_list(CLICK_APPS_KEY)
+}
+
+pub fn set_click_apps(apps: &[String]) {
+    set_string_list(CLICK_APPS_KEY, apps);
+}
+
+fn string_list(key: &str) -> Vec<String> {
+    let list = NSUserDefaults::standardUserDefaults().stringArrayForKey(&NSString::from_str(key));
+    list.map(|list| list.iter().map(|item| item.to_string()).collect()).unwrap_or_default()
+}
+
+fn set_string_list(key: &str, items: &[String]) {
+    let names: Vec<Retained<NSString>> = items.iter().map(|item| NSString::from_str(item)).collect();
     let list = objc2_foundation::NSArray::from_retained_slice(&names);
-    unsafe { NSUserDefaults::standardUserDefaults().setObject_forKey(Some(&list), &NSString::from_str(PANEL_APPS_KEY)) };
+    unsafe { NSUserDefaults::standardUserDefaults().setObject_forKey(Some(&list), &NSString::from_str(key)) };
 }
 
 /// Показывать ли панель под строкой меню (по умолчанию да).

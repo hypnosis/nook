@@ -106,13 +106,21 @@ pub fn app_item_open(pid: i32, index: usize) -> bool {
     let selected = attribute(&item, "AXSelected")
         .and_then(|value| value.downcast::<CFBoolean>().ok())
         .is_some_and(|value| value.as_bool());
-    selected
-        || children(&item, "AXChildren").iter().any(|child| {
-            let is_menu = attribute(child, "AXRole")
-                .and_then(|role| role.downcast::<CFString>().ok())
-                .is_some_and(|role| role.to_string() == "AXMenu");
-            is_menu && rect(child).is_some_and(|rect| rect.size.width > 0.0 && rect.size.height > 0.0)
-        })
+    selected || menu_shown(&item)
+}
+
+/// Показано ли у иконки настоящее меню (AXMenu с размером): такое закрывается кликом мимо само.
+pub fn app_menu_shown(pid: i32, index: usize) -> bool {
+    app_item(pid, index).is_some_and(|item| menu_shown(&item))
+}
+
+fn menu_shown(item: &AXUIElement) -> bool {
+    children(item, "AXChildren").iter().any(|child| {
+        let is_menu = attribute(child, "AXRole")
+            .and_then(|role| role.downcast::<CFString>().ok())
+            .is_some_and(|role| role.to_string() == "AXMenu");
+        is_menu && rect(child).is_some_and(|rect| rect.size.width > 0.0 && rect.size.height > 0.0)
+    })
 }
 
 /// Иконка номер `index` (слева направо) приложения `pid` в его AXExtrasMenuBar.

@@ -23,7 +23,7 @@ impl Controller {
         items.spacer.setVisible(uses_spacer());
 
         *self.ivars().items.borrow_mut() = Some(items);
-        self.ivars().hidden.set(false);
+        self.ivars().bar.set(super::state::Bar::Expanded);
         self.setup_panel();
 
         // Размещение элемента приходит как NSWindowDidMoveNotification: macOS шлёт его, когда
@@ -146,7 +146,7 @@ impl Controller {
         }
 
         self.ivars().placement_done.set(true);
-        self.watch_order(!self.ivars().hidden.get());
+        self.watch_order(!self.collapsed());
         // Отписываемся от событий перемещения — стартовая настройка завершена.
         let observer: &AnyObject = self.as_ref();
         unsafe {
@@ -156,8 +156,9 @@ impl Controller {
                 None,
             );
         }
-        if !self.ivars().hidden.get() {
-            self.toggle();
+        // Нажатие или проход снимков уже держат строку: свернёт их конец, не размещение.
+        if !self.collapsed() && !self.busy() {
+            self.collapse();
         }
     }
 }

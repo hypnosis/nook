@@ -13,7 +13,8 @@
 //! строку с тех пор сворачивали или раскрывали.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Instant;
 
@@ -25,6 +26,7 @@ use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSArray, NSBundle, NSNumber, NSSize};
 
+use super::state::{Effect, Event};
 use super::{on_main, on_main_wait, Controller};
 use crate::agent::{self, IconWindow};
 use crate::layout::{self, app_of, Mode, Rows};
@@ -37,22 +39,18 @@ use crate::tuning::{
 };
 use crate::visibility;
 
-/// Идёт нажатие копии или проход снимков: строка не сворачивается, ограничение не меняется.
-static BUSY: AtomicBool = AtomicBool::new(false);
-/// Клик по `<` пришёл, пока шло нажатие копии: строка свернётся сразу после него.
-static COLLAPSE_PENDING: AtomicBool = AtomicBool::new(false);
+/// Клик по `<` во время нажатия копии: работа перестаёт ждать окно. Пишет главный поток.
+static PRESS_STOP: AtomicBool = AtomicBool::new(false);
 /// macOS отказала в ограничении: до перезапуска Nook прячет спейсером.
 static REFUSED: AtomicBool = AtomicBool::new(false);
+/// Приложения, которые открываются только настоящим кликом; хранятся в настройках.
+static NEEDS_CLICK: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
-/// Нажатие или проход снимков ещё идут: строку сворачивать нельзя.
-pub fn is_busy() -> bool {
-    BUSY.load(Ordering::SeqCst)
+/// Клик по `<` во время нажатия копии: работа перестаёт ждать окно, строка сворачивается.
+pub fn stop_press() {
+    PRESS_STOP.store(true, Ordering::SeqCst);
 }
 
-/// Свернуть строку, как только закончится нажатие копии или проход снимков.
-pub fn collapse_when_free() {
-    COLLAPSE_PENDING.store(true, Ordering::SeqCst);
-}
 
 /// Прячет ли Nook ограничением видимости. macOS сопоставляет список только с приложениями из
 /// «Программ»: запущенный из другого места Nook спрятал бы и свой `<`.
@@ -105,7 +103,7 @@ impl Controller {
     }
 
     fn is_current(&self, epoch: u64) -> bool {
-        self.ivars().epoch.get() == epoch && !self.ivars().hidden.get()
+        self.ivars().epoch.get() == epoch && !self.collapsed()
     }
 
     fn shroud_ids(&self) -> ShroudIds {
@@ -123,10 +121,10 @@ impl Controller {
 
     /// Держит ограничение по состоянию строки. Пока идёт нажатие копии, список держит оно.
     pub(super) fn apply_restriction(&self) {
-        if !restricts() || is_busy() {
+        if !restricts() || self.busy() {
             return;
         }
-        let collapsed = self.ivars().hidden.get();
+        let collapsed = self.collapsed();
         if collapsed {
             self.ivars().kept.take();
             self.ivars().grown.borrow_mut().clear();
@@ -161,7 +159,7 @@ impl Controller {
         visibility::release();
         if let Some(items) = self.items() {
             items.spacer.setVisible(true);
-            if self.ivars().hidden.get() {
+            if self.collapsed() {
                 items.spacer.setLength(self.hidden_width());
             }
         }
@@ -214,7 +212,7 @@ impl Controller {
 
     /// Тик сторожа, пока строка раскрыта: прочитать строку, если не идёт нажатие или чтение.
     pub(super) fn tick_read(&self) {
-        if is_busy() || self.ivars().reading.get() {
+        if self.busy() || self.ivars().reading.get() {
             return;
         }
         self.follow_kept();
@@ -225,11 +223,15 @@ impl Controller {
     /// строка только что раскрылась, сначала дать ей встать.
     fn read_panel(&self, epoch: u64, settle: bool) {
         if self.ivars().reading.replace(true) {
+            // Идущее чтение начато до нового раскрытия и будет выброшено: нужно новое.
+            if settle {
+                self.ivars().reread.set(true);
+            }
             return;
         }
         let mode = self.mode();
         let known: Vec<(String, f64)> = self.ivars().pictures.borrow().iter().map(|(key, (_, width))| (key.clone(), *width)).collect();
-        let (height, ids) = (self.bar_height(), self.shroud_ids());
+        let ids = self.shroud_ids();
         // Проявленное у `<` приложение подсвечено или открыто: снимок взял бы подсветку.
         let shoot = self.ivars().kept.borrow().is_none();
         // Приложения панели снимает только проход снимков: в обычном чтении они видны лишь
@@ -252,46 +254,52 @@ impl Controller {
                 .cloned()
                 .collect();
             let missing = if shoot { missing } else { Vec::new() };
-            let mut shots = still_shots(shoot_icons(&missing, &ids), &missing);
+            let shots = still_shots(shoot_icons(&missing, &ids), &missing);
+            let mut hidden = Vec::new();
             if shoot && mode == Mode::Auto {
-                let hidden: Vec<String> = icons
+                hidden = icons
                     .iter()
                     .filter(|icon| app_of(icon).is_some() && !icon.onscreen && icon.x < anchor)
                     .filter(|icon| !known.iter().any(|(key, _)| *key == icon.key))
                     .map(|icon| icon.key.clone())
                     .collect();
-                if !hidden.is_empty() && !BUSY.swap(true, Ordering::SeqCst) {
-                    shots.extend(shoot_behind_overflow(&hidden, height, &ids));
-                    BUSY.store(false, Ordering::SeqCst);
-                }
             }
-            on_main(move |controller| controller.apply_reading(epoch, icons, shots));
+            on_main(move |controller| {
+                // Отклонённое чтение устарело: его иконки за `»` снимать нельзя.
+                if controller.apply_reading(epoch, icons, shots) && !hidden.is_empty() {
+                    controller.shoot_behind(hidden);
+                }
+            });
         });
     }
 
     /// Новое чтение строки: вердикт сторожа, картинки, ряды, ограничение, вид панели и
-    /// редактора. При нарушенном порядке ряды не трогаются.
-    fn apply_reading(&self, epoch: u64, icons: Vec<IconWindow>, shots: Vec<Shot>) {
+    /// редактора. При нарушенном порядке ряды не трогаются. Ложь — чтение не применено.
+    fn apply_reading(&self, epoch: u64, icons: Vec<IconWindow>, shots: Vec<Shot>) -> bool {
         self.ivars().reading.set(false);
+        if self.ivars().reread.replace(false) && !self.collapsed() {
+            self.read_panel(self.ivars().epoch.get(), true);
+        }
         if !self.is_current(epoch) {
-            return;
+            return false;
         }
         *self.ivars().calm.borrow_mut() =
             icons.iter().filter(|icon| icon.onscreen).map(|icon| (icon.key.clone(), icon.x, icon.width)).collect();
         let windows = crate::bar::BarWindows::from(icons);
         if self.judge_order(&windows) != crate::bar::Order::Ok {
-            return;
+            return false;
         }
         let icons = windows.icons().to_vec();
         self.keep_shots(shots);
-        if is_busy() {
-            return;
+        if self.busy() {
+            return false;
         }
         self.take_reading(&icons);
         self.apply_restriction();
         self.render_panel();
         self.render_editor();
         self.shoot_panel_if_needed();
+        true
     }
 
     fn keep_shots(&self, shots: Vec<Shot>) {
@@ -361,8 +369,8 @@ impl Controller {
         let anchor_window = self.items().and_then(|items| items.anchor.button(mtm)).and_then(|button| button.window());
         let mut panel = self.ivars().panel.borrow_mut();
         let Some(panel) = panel.as_mut() else { return };
-        let revealing = is_busy() || self.ivars().kept.borrow().is_some();
-        if !crate::settings::show_panel() || ids.is_empty() || self.ivars().hidden.get() || revealing {
+        let revealing = self.busy() || self.ivars().kept.borrow().is_some();
+        if !crate::settings::show_panel() || ids.is_empty() || self.collapsed() || revealing {
             panel.hide();
             return;
         }
@@ -402,8 +410,8 @@ impl Controller {
 
     /// Раздел «Расположение» открыт: строка раскрывается, чтобы снять основной ряд.
     pub(super) fn editor_needs_icons(&self) {
-        if self.ivars().hidden.get() {
-            self.toggle();
+        if self.collapsed() {
+            self.expand();
         } else {
             self.render_editor();
             self.tick_read();
@@ -413,19 +421,22 @@ impl Controller {
     /// Клик по копии `id` в панели: нажать настоящую иконку.
     pub(super) fn clone_clicked(&self, id: u32) {
         let Some(key) = self.key_of(id) else { return };
-        if BUSY.swap(true, Ordering::SeqCst) {
+        let reveal = self.mode() == Mode::Manual;
+        if self.dispatch(Event::CloneClick { reveal }) != Effect::StartPress {
+            log::debug!("копия: {key} — строка занята, клик пропущен");
             return;
         }
+        PRESS_STOP.store(false, Ordering::SeqCst);
         let (ids, height) = (self.shroud_ids(), self.bar_height());
-        if self.mode() == Mode::Auto {
+        if !reveal {
             thread::spawn(move || {
                 press(&key, &ids, height);
-                on_main(|controller| controller.busy_over());
+                on_main(|controller| controller.press_done(None));
             });
             return;
         }
         let Some(app) = key.split_once('#').map(|(app, _)| app.to_string()) else {
-            self.busy_over();
+            self.press_done(None);
             return;
         };
         self.hide_panel();
@@ -435,49 +446,26 @@ impl Controller {
             if !ok {
                 on_main(|controller| {
                     controller.restriction_refused();
-                    controller.busy_over();
+                    controller.press_done(None);
                 });
                 return;
             }
             thread::spawn(move || {
                 let kept = press_revealed(&key);
-                on_main(move |controller| controller.reveal_done(kept));
+                on_main(move |controller| controller.press_done(kept));
             });
         });
     }
 
-    /// Меню копии закрылось: строка сворачивается, иконка уходит без показа основного ряда.
-    /// Не нажатое приложение `kept` остаётся у `<`.
-    fn reveal_done(&self, kept: Option<Kept>) {
-        BUSY.store(false, Ordering::SeqCst);
-        COLLAPSE_PENDING.store(false, Ordering::SeqCst);
-        if kept.is_some() {
-            *self.ivars().kept.borrow_mut() = kept;
+    /// Нажатие закончилось. Не нажатое приложение `kept` остаётся у `<`, если свернуть не
+    /// просили; иначе проявленное приложение уходит вместе со сворачиванием.
+    fn press_done(&self, kept: Option<Kept>) {
+        // Новое нажатие отменяет прежнее приложение у `<`: держится только то, что не нажалось сейчас.
+        let keep = self.dispatch(Event::PressDone { kept: kept.is_some() }) == Effect::Keep;
+        *self.ivars().kept.borrow_mut() = if keep { kept } else { None };
+        if !self.collapsed() {
             self.apply_restriction();
             self.render_panel();
-            return;
-        }
-        self.collapse_after_reveal();
-    }
-
-    /// Проявленная иконка отработала: строка сразу сворачивается. Свернуть нельзя (порядок
-    /// `<` не подтверждён) — строка возвращается раскрытой, как была.
-    fn collapse_after_reveal(&self) {
-        if !self.ivars().hidden.get() {
-            self.toggle();
-        }
-        if !self.ivars().hidden.get() {
-            self.apply_restriction();
-            self.render_panel();
-        }
-    }
-
-    /// Нажатие или проход снимков закончились: строка свободна, отложенный клик по `<` её
-    /// сворачивает.
-    fn busy_over(&self) {
-        BUSY.store(false, Ordering::SeqCst);
-        if COLLAPSE_PENDING.swap(false, Ordering::SeqCst) && !self.ivars().hidden.get() {
-            self.toggle();
         }
     }
 
@@ -498,14 +486,35 @@ impl Controller {
         };
         if closed {
             self.ivars().kept.take();
-            self.collapse_after_reveal();
+            self.dispatch(Event::KeptClosed);
+            if !self.collapsed() {
+                self.apply_restriction();
+                self.render_panel();
+            }
         }
+    }
+
+    /// Авто: иконки за `»` без снимка — на миг выводятся и снимаются.
+    fn shoot_behind(&self, hidden: Vec<String>) {
+        if self.dispatch(Event::ShootStart) != Effect::StartShoot {
+            return;
+        }
+        let (ids, height) = (self.shroud_ids(), self.bar_height());
+        thread::spawn(move || {
+            let shots = shoot_behind_overflow(&hidden, height, &ids);
+            on_main(move |controller| {
+                controller.keep_shots(shots);
+                controller.dispatch(Event::ShootDone);
+                controller.render_panel();
+                controller.render_editor();
+            });
+        });
     }
 
     /// Иконке панели нет снимка или её ещё не видели: приложения панели на миг проявляются
     /// под шторкой и снимаются. Каждое приложение — не больше одного прохода за запуск.
     fn shoot_panel_if_needed(&self) {
-        if self.mode() != Mode::Manual || self.ivars().hidden.get() || !crate::permissions::screen_recording_granted() {
+        if self.mode() != Mode::Manual || self.collapsed() || !crate::permissions::screen_recording_granted() {
             return;
         }
         let rows = self.rows();
@@ -522,7 +531,7 @@ impl Controller {
             .filter(|app| !self.ivars().shot_apps.borrow().contains(app))
             .collect();
         drop(pictures);
-        if lacking.is_empty() || BUSY.swap(true, Ordering::SeqCst) {
+        if lacking.is_empty() || self.dispatch(Event::ShootStart) != Effect::StartShoot {
             return;
         }
         self.ivars().shot_apps.borrow_mut().extend(lacking.iter().cloned());
@@ -555,13 +564,13 @@ impl Controller {
             on_main(move |controller| {
                 controller.ivars().reshoot.borrow_mut().extend(moved);
                 controller.keep_shots(shots);
+                controller.dispatch(Event::ShootDone);
                 if controller.is_current(epoch) {
                     controller.take_reading(&icons);
                 }
                 controller.apply_restriction();
                 controller.render_panel();
                 controller.render_editor();
-                controller.busy_over();
             });
             thread::sleep(BAR_SETTLE);
             on_main(|controller| {
@@ -629,7 +638,7 @@ impl Controller {
         if let Some(settings) = self.ivars().settings.borrow().as_ref() {
             settings.refresh();
         }
-        if !self.ivars().hidden.get() {
+        if !self.collapsed() {
             self.panel_after_expand();
         }
     }
@@ -726,13 +735,20 @@ fn press_revealed(key: &str) -> Option<Kept> {
     app_of(&icon).map(|app| Kept { app: app.to_string(), pid: icon.pid, index: index_of(&icon.key), before, opened: false })
 }
 
-/// Ждёт, пока иконка `key` нарисуется.
+/// Ждёт, пока иконка `key` нарисуется и встанет.
+/// Нарисованная, но ещё доезжающая иконка не годится: клик ушёл бы мимо. Годится та, что два
+/// чтения подряд стоит на одном месте.
 fn wait_revealed(key: &str) -> Option<IconWindow> {
     let limit = Instant::now() + REVEAL_TIMEOUT;
-    while Instant::now() < limit {
-        if let Some(icon) = agent::icon_layout().into_iter().find(|icon| icon.key == key && icon.onscreen) {
-            return Some(icon);
+    let mut previous: Option<IconWindow> = None;
+    while Instant::now() < limit && !PRESS_STOP.load(Ordering::SeqCst) {
+        let icon = agent::icon_layout().into_iter().find(|icon| icon.key == key && icon.onscreen);
+        if let (Some(icon), Some(before)) = (&icon, &previous) {
+            if icon.x == before.x && icon.width == before.width {
+                return Some(icon.clone());
+            }
         }
+        previous = icon;
         thread::sleep(MENU_POLL);
     }
     None
@@ -811,18 +827,120 @@ fn behind_overflow<T>(ids: &ShroudIds, height: f64, work: impl FnOnce(&[IconWind
     Some(result)
 }
 
-/// Нажимает нарисованную иконку через Accessibility и ждёт, пока закроются меню приложения.
-/// Ложь — приложение нажатие не приняло или меню не открылось.
+/// Нажимает нарисованную иконку и ждёт, пока закроются меню приложения. Сначала через
+/// Accessibility; не открылось — настоящим кликом. Ложь — не открылось ничего.
 fn press_and_wait(icon: &IconWindow) -> bool {
-    let index = index_of(&icon.key);
-    let before = crate::windows::menu_windows_of(icon.pid);
-    if !agent::press_app_item(icon.pid, index) || !menu_appeared(icon.pid, index, &before, PRESS_APPEAR_TIMEOUT) {
-        log::debug!("копия: {} не открылась через Accessibility", icon.key);
+    // Пока иконка проявлялась, пользователь кликнул `<`: нажимать уже нельзя.
+    if PRESS_STOP.load(Ordering::SeqCst) {
+        log::debug!("копия: {} — клик по `<`, не нажимаю", icon.key);
         return false;
     }
-    log::debug!("копия: {} нажата через Accessibility", icon.key);
-    wait_menus_closed(icon.pid, index, &before);
+    let index = index_of(&icon.key);
+    let before = Before {
+        menus: crate::windows::menu_windows_of(icon.pid),
+        windows: crate::windows::app_windows_of(icon.pid),
+        front: front_pid(),
+    };
+    let app = icon.key.rsplit_once('#').map_or(icon.key.as_str(), |(app, _)| app).to_string();
+    // Одно нажатие — один способ: известному приложению сразу настоящий клик, остальным —
+    // Accessibility с полным ожиданием, чтобы медленное меню не получило второго клика.
+    let by_click = needs_click(&app);
+    // Ответ Accessibility ненадёжен: приложение с открытым меню отвечает с опозданием и
+    // ошибкой. Открылось ли — решает только ожидание окна, иначе второй клик закроет меню.
+    let pressed = by_click && real_click(icon) || !by_click && {
+        agent::press_app_item(icon.pid, index);
+        true
+    };
+    let mut opened = pressed.then(|| wait_opened(icon.pid, index, &before, PRESS_APPEAR_TIMEOUT)).flatten();
+    let mut by_click = by_click;
+    if opened.is_none() && !by_click && !PRESS_STOP.load(Ordering::SeqCst) {
+        // Accessibility не открыло ничего за полное время: приложение ждёт события мыши.
+        opened = real_click(icon).then(|| wait_opened(icon.pid, index, &before, PRESS_APPEAR_TIMEOUT)).flatten();
+        if opened.is_some() {
+            by_click = true;
+            remember_click_app(app);
+        }
+    }
+    let Some(opened) = opened else {
+        log::debug!("копия: {} не открылась (окна до нажатия {:?})", icon.key, before.menus);
+        return false;
+    };
+    let how = if by_click { "настоящим кликом" } else { "через Accessibility" };
+    match opened {
+        Opened::Menu => {
+            let popup = crate::windows::popup_menus_of(icon.pid).iter().any(|id| !before.menus.contains(id));
+            let kind = if popup || agent::app_menu_shown(icon.pid, index) { "меню" } else { "всплывающее окно" };
+            log::debug!("копия: {} открыла {kind} {how}", icon.key);
+            wait_menus_closed(icon.pid, index, &before.menus);
+        }
+        Opened::Window => log::debug!("копия: {} открыла окно приложения {how}", icon.key),
+    }
     true
+}
+
+/// Открывается ли приложение только настоящим кликом.
+fn needs_click(app: &str) -> bool {
+    let mut apps = NEEDS_CLICK.lock().unwrap_or_else(|e| e.into_inner());
+    apps.get_or_insert_with(|| crate::settings::click_apps().into_iter().collect()).contains(app)
+}
+
+/// Запоминает навсегда, что приложение открывается только настоящим кликом.
+fn remember_click_app(app: String) {
+    let mut apps = NEEDS_CLICK.lock().unwrap_or_else(|e| e.into_inner());
+    let apps = apps.get_or_insert_with(|| crate::settings::click_apps().into_iter().collect());
+    if apps.insert(app) {
+        let mut list: Vec<String> = apps.iter().cloned().collect();
+        list.sort();
+        crate::settings::set_click_apps(&list);
+    }
+}
+
+/// Окна приложения до нажатия: меню и всплывающие окна, обычные окна.
+struct Before {
+    menus: Vec<u32>,
+    windows: Vec<u32>,
+    /// Приложение на переднем плане.
+    front: i32,
+}
+
+/// Процесс приложения на переднем плане.
+fn front_pid() -> i32 {
+    objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication().map_or(0, |app| app.processIdentifier())
+}
+
+/// Что открыло нажатие: меню или всплывающее окно у иконки — или обычное окно приложения.
+enum Opened {
+    Menu,
+    Window,
+}
+
+/// Ждёт до `timeout`, пока нажатие что-то откроет.
+fn wait_opened(pid: i32, index: usize, before: &Before, timeout: std::time::Duration) -> Option<Opened> {
+    let limit = Instant::now() + timeout;
+    loop {
+        if menu_open(pid, index, &before.menus) {
+            return Some(Opened::Menu);
+        }
+        if crate::windows::app_windows_of(pid).iter().any(|id| !before.windows.contains(id)) {
+            return Some(Opened::Window);
+        }
+        // Значок помощника открыл основное приложение: на передний план вышел другой процесс.
+        let front = front_pid();
+        if front != before.front && front != pid && front != std::process::id() as i32 {
+            return Some(Opened::Window);
+        }
+        if Instant::now() > limit {
+            return None;
+        }
+        thread::sleep(MENU_POLL);
+    }
+}
+
+/// Настоящий клик по середине иконки: часть приложений открывается только от события мыши.
+fn real_click(icon: &IconWindow) -> bool {
+    let height = agent::bar_height().unwrap_or(0.0);
+    let center = CGPoint::new(icon.x + icon.width / 2.0, height / 2.0);
+    height > 0.0 && crate::mouse::click_at(center)
 }
 
 /// Номер иконки приложения из её ключа `app#номер`.
@@ -836,25 +954,23 @@ fn menu_open(pid: i32, index: usize, before: &[u32]) -> bool {
     agent::app_item_open(pid, index) || crate::windows::menu_windows_of(pid).iter().any(|id| !before.contains(id))
 }
 
-/// Ждёт до `timeout`, пока у иконки откроется меню.
-fn menu_appeared(pid: i32, index: usize, before: &[u32], timeout: std::time::Duration) -> bool {
-    let limit = Instant::now() + timeout;
-    while !menu_open(pid, index, before) {
-        if Instant::now() > limit {
-            return false;
-        }
-        thread::sleep(MENU_POLL);
-    }
-    true
-}
-
 /// Ждёт, пока закроются меню иконки и все всплывающие окна приложения. Приложения подменяют
 /// окно меню на лету, поэтому следим за всеми, а не за одним номером.
+/// Клик по `<` прекращает ожидание: строка сворачивается, окно приложения Nook не трогает.
 fn wait_menus_closed(pid: i32, index: usize, before: &[u32]) {
     let limit = Instant::now() + MENU_MAX_OPEN;
     let mut quiet = 0;
-    let needed = || if COLLAPSE_PENDING.load(Ordering::SeqCst) { 1 } else { MENU_CLOSED_POLLS };
-    while quiet < needed() && Instant::now() < limit {
+    while quiet < MENU_CLOSED_POLLS && Instant::now() < limit {
+        if PRESS_STOP.load(Ordering::SeqCst) {
+            // Меню закрывается от клика по `<` само, всплывающее окно — нет: его закрывает Esc.
+            if crate::windows::popovers_of(pid).iter().any(|id| !before.contains(id)) {
+                log::debug!("копия: клик по `<` — закрываю всплывающее окно клавишей Esc");
+                crate::mouse::escape_to(pid);
+            } else {
+                log::debug!("копия: клик по `<` — не жду окно");
+            }
+            return;
+        }
         quiet = if menu_open(pid, index, before) { 0 } else { quiet + 1 };
         thread::sleep(MENU_POLL);
     }
