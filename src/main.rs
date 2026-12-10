@@ -16,6 +16,7 @@ mod menu;
 mod mouse;
 mod onboarding;
 mod panel;
+mod registry;
 mod editor;
 mod permissions;
 mod settings;

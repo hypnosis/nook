@@ -20,12 +20,6 @@ pub fn popup_menus_of(pid: i32) -> Vec<u32> {
     windows_of(pid, |layer| layer == POPUP_MENU_LAYER)
 }
 
-/// Всплывающие окна процесса `pid` над обычными, кроме меню: popover и похожие. Клик мимо их
-/// не всегда закрывает.
-pub fn popovers_of(pid: i32) -> Vec<u32> {
-    windows_of(pid, |layer| layer > 0 && layer != POPUP_MENU_LAYER)
-}
-
 /// Обычные окна процесса `pid` на экране: окна, которые приложение открывает как программа.
 pub fn app_windows_of(pid: i32) -> Vec<u32> {
     windows_of(pid, |layer| layer == 0)

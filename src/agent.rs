@@ -123,6 +123,15 @@ fn menu_shown(item: &AXUIElement) -> bool {
     })
 }
 
+/// Сколько значков приложение `pid` сообщает о себе в своём AXExtrasMenuBar — даже спрятанное.
+/// `None` — приложение о значках молчит (Google Drive) или не ответило.
+pub fn reported_items(pid: i32) -> Option<usize> {
+    let app = unsafe { AXUIElement::new_application(pid) };
+    unsafe { app.set_messaging_timeout(AX_TIMEOUT) };
+    let bar = attribute(&app, "AXExtrasMenuBar")?.downcast::<AXUIElement>().ok()?;
+    Some(children(&bar, "AXChildren").len())
+}
+
 /// Иконка номер `index` (слева направо) приложения `pid` в его AXExtrasMenuBar.
 fn app_item(pid: i32, index: usize) -> Option<CFRetained<AXUIElement>> {
     let app = unsafe { AXUIElement::new_application(pid) };
@@ -138,15 +147,6 @@ fn app_item(pid: i32, index: usize) -> Option<CFRetained<AXUIElement>> {
 pub fn bar_height() -> Option<f64> {
     let app = agent_app()?;
     children(&app, "AXWindows").iter().find_map(|window| rect(window)).map(|rect| rect.size.height).filter(|height| *height > 0.0)
-}
-
-/// Правый край меню активного приложения в строке: левее него шторке не место.
-pub fn app_menu_right() -> Option<f64> {
-    let front = objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication()?;
-    let app = unsafe { AXUIElement::new_application(front.processIdentifier()) };
-    unsafe { app.set_messaging_timeout(AX_TIMEOUT) };
-    let bar = attribute(&app, "AXMenuBar")?.downcast::<AXUIElement>().ok()?;
-    children(&bar, "AXChildren").iter().filter_map(|item| rect(item)).map(|rect| rect.origin.x + rect.size.width).reduce(f64::max)
 }
 
 fn agent_app() -> Option<CFRetained<AXUIElement>> {

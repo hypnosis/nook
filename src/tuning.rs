@@ -49,6 +49,9 @@ pub const SHOT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Опрос и таймауты окна, открытого кликом по копии.
 pub const MENU_POLL: Duration = Duration::from_millis(50);
+
+/// Сколько ждать, пока меню копии закроется от Esc, прежде чем свернуть строку.
+pub const ESCAPE_CLOSE_TIMEOUT: Duration = Duration::from_millis(400);
 /// Сколько ждать, пока нажатие копии что-то откроет.
 pub const PRESS_APPEAR_TIMEOUT: Duration = Duration::from_millis(800);
 /// Пауза между нажатием и отпусканием настоящего клика по иконке.
@@ -63,7 +66,7 @@ pub const MENU_CLOSED_POLLS: u32 = 6;
 
 /// Столько строка перекладывается после смены ширины элемента Nook.
 pub const BAR_SETTLE: Duration = Duration::from_millis(350);
+/// Значки за `»` без картинки снимаются не чаще этого: каждое нажатие `»` двигает строку.
+pub const BEHIND_RETRY: Duration = Duration::from_secs(5);
 /// Столько иконки выходят из-за `»` после её нажатия и уходят обратно.
 pub const OVERFLOW_SETTLE: Duration = Duration::from_millis(600);
-/// Ширина полосы шторки, если нет ни чёлки, ни меню приложения, pt.
-pub const STRIP_FALLBACK_WIDTH: f64 = 400.0;

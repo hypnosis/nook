@@ -8,7 +8,8 @@
 use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::panic::AssertUnwindSafe;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
@@ -62,6 +63,7 @@ pub fn hold(bundles: Vec<String>, done: impl FnOnce(bool) + 'static) {
         }
         state.generation += 1;
         state.wanted = Some(bundles.clone());
+        mark_changed();
         Ok(Some(state.generation))
     });
     let generation = match order {
@@ -78,6 +80,9 @@ pub fn hold(bundles: Vec<String>, done: impl FnOnce(bool) + 'static) {
 /// Снять ограничение: строка снова целиком.
 pub fn release() {
     let old = STATE.with_borrow_mut(|state| {
+        if state.wanted.is_some() || state.held.is_some() {
+            mark_changed();
+        }
         state.generation += 1;
         state.wanted = None;
         state.waiting.clear();
@@ -86,6 +91,21 @@ pub fn release() {
     if let Some(old) = old {
         invalidate(&old);
     }
+}
+
+/// Когда список последний раз менялся: после смены macOS ещё двигает иконки, а Accessibility
+/// уже показывает их на новых местах.
+static CHANGED: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn mark_changed() {
+    if let Ok(mut changed) = CHANGED.lock() {
+        *changed = Some(Instant::now());
+    }
+}
+
+/// Список не менялся с момента за `settle` до `since` и позже: иконки строки стояли на местах.
+pub fn calm_since(since: Instant, settle: Duration) -> bool {
+    CHANGED.lock().map_or(true, |changed| changed.is_none_or(|at| at + settle <= since))
 }
 
 /// Список приложений, который держится или вот-вот начнёт; `None` — ограничения нет.

@@ -9,7 +9,6 @@
 //! Иконки панели показывает своя панель под строкой; поток панели — в `panel.rs`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::time::Instant;
 
 use dispatch2::DispatchQueue;
@@ -79,10 +78,6 @@ pub struct ControllerIvars {
     icons: RefCell<Vec<IconWindow>>,
     /// Ряды строки по приложениям.
     sections: RefCell<Sections>,
-    /// Приложения панели, которые уже проявлялись ради снимка.
-    shot_apps: RefCell<Vec<String>>,
-    /// Приложения, снятые на ходу: снимутся заново при следующем раскрытии.
-    reshoot: RefCell<Vec<String>>,
     /// Места нарисованных иконок в прошлом чтении строки: снимается только иконка, что стояла там же.
     calm: RefCell<Vec<(String, f64, f64)>>,
     /// Список ограничения раскрытой строки: растёт, пока строка раскрыта.
@@ -91,8 +86,12 @@ pub struct ControllerIvars {
     kept: RefCell<Option<panel::Kept>>,
     /// Ключи иконок по номерам, которые получают копии в панели и редакторе.
     keys: RefCell<Vec<String>>,
-    /// Снимок каждой иконки без фона строки и ширина, при которой он снят.
-    pictures: RefCell<HashMap<String, (Retained<NSImage>, f64)>>,
+    /// Реестр значков: число значков каждого приложения и их картинки без фона строки.
+    registry: RefCell<crate::registry::Registry<Retained<NSImage>>>,
+    /// Приложения панели, у которых в прошлом чтении было открыто меню: их не прятать.
+    menus_open: RefCell<Vec<String>>,
+    /// Когда в последний раз снимали значки за `»`: нажимать её на каждом чтении нельзя.
+    behind_at: Cell<Option<Instant>>,
     /// Поколение строки: растёт при каждом сворачивании и раскрытии.
     epoch: Cell<u64>,
     /// Фоновое чтение строки уже идёт.
@@ -299,13 +298,13 @@ impl Controller {
             panel: RefCell::new(None),
             icons: RefCell::new(Vec::new()),
             sections: RefCell::new(Sections::default()),
-            shot_apps: RefCell::new(Vec::new()),
-            reshoot: RefCell::new(Vec::new()),
             calm: RefCell::new(Vec::new()),
             grown: RefCell::new(Vec::new()),
             kept: RefCell::new(None),
             keys: RefCell::new(Vec::new()),
-            pictures: RefCell::new(HashMap::new()),
+            registry: RefCell::default(),
+            menus_open: RefCell::new(Vec::new()),
+            behind_at: Cell::new(None),
             epoch: Cell::new(0),
             reading: Cell::new(false),
             reread: Cell::new(false),

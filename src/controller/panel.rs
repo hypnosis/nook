@@ -34,8 +34,7 @@ use crate::panel::Panel;
 use crate::shroud::Shroud;
 use crate::status_bar::ANCHOR_AUTOSAVE;
 use crate::tuning::{
-    BAR_SETTLE, MENU_CLOSED_POLLS, MENU_MAX_OPEN, MENU_POLL, OVERFLOW_SETTLE, PRESS_APPEAR_TIMEOUT, REVEAL_TIMEOUT,
-    STRIP_FALLBACK_WIDTH,
+    BAR_SETTLE, MENU_CLOSED_POLLS, MENU_MAX_OPEN, ESCAPE_CLOSE_TIMEOUT, MENU_POLL, BEHIND_RETRY, OVERFLOW_SETTLE, PRESS_APPEAR_TIMEOUT, REVEAL_TIMEOUT,
 };
 use crate::visibility;
 
@@ -133,11 +132,7 @@ impl Controller {
         let allowed = match self.ivars().kept.borrow().as_ref() {
             Some(kept) => Some(layout::revealed(&sections, &kept.app)),
             None if collapsed => layout::allowed(true, self.mode(), &sections, &[]),
-            None => layout::allowed(false, self.mode(), &sections, &running_bundles()).map(|list| {
-                let grown = layout::grown(&self.ivars().grown.borrow(), list, &sections.panel);
-                *self.ivars().grown.borrow_mut() = grown.clone();
-                grown
-            }),
+            None => self.expanded_allowed(),
         };
         drop(sections);
         match allowed {
@@ -148,6 +143,29 @@ impl Controller {
             }),
             None => visibility::release(),
         }
+    }
+
+    /// Список раскрытой строки: все запущенные, кроме известных реестру приложений панели.
+    /// `None` — прятать нечего, ограничение снимается. Список только растёт, пока строка раскрыта.
+    fn expanded_allowed(&self) -> Option<Vec<String>> {
+        if self.mode() != Mode::Manual {
+            return None;
+        }
+        let running = running_bundles();
+        let previous = self.ivars().grown.borrow().clone();
+        let list = self.ivars().registry.borrow().allowed_expanded(
+            &running,
+            &crate::settings::panel_apps(),
+            &previous,
+            &self.ivars().menus_open.borrow(),
+        );
+        let hidden: Vec<String> = running.iter().filter(|app| !list.contains(app)).cloned().collect();
+        if hidden.is_empty() {
+            return None;
+        }
+        let grown = layout::grown(&previous, list, &hidden);
+        *self.ivars().grown.borrow_mut() = grown.clone();
+        Some(grown)
     }
 
     /// macOS отказала в ограничении: Nook дальше прячет спейсером, панель — в авто.
@@ -188,8 +206,6 @@ impl Controller {
     /// Строка раскрылась: ограничение по раскрытой строке, затем чтение.
     pub(super) fn panel_after_expand(&self) {
         let epoch = self.next_epoch();
-        let reshoot = std::mem::take(&mut *self.ivars().reshoot.borrow_mut());
-        self.ivars().shot_apps.borrow_mut().retain(|app| !reshoot.contains(app));
         self.apply_restriction();
         // Готовые картинки показываются сразу, чтение строки только обновит панель.
         self.render_panel();
@@ -219,8 +235,8 @@ impl Controller {
         self.read_panel(self.ivars().epoch.get(), false);
     }
 
-    /// Читает строку в фоне и снимает нарисованные иконки левее `<` без картинки. `settle` —
-    /// строка только что раскрылась, сначала дать ей встать.
+    /// Читает строку в фоне: число значков каждого приложения для реестра и снимки нарисованных
+    /// иконок левее `<` без картинки. `settle` — строка только что раскрылась, дать ей встать.
     fn read_panel(&self, epoch: u64, settle: bool) {
         if self.ivars().reading.replace(true) {
             // Идущее чтение начато до нового раскрытия и будет выброшено: нужно новое.
@@ -229,44 +245,50 @@ impl Controller {
             }
             return;
         }
-        let mode = self.mode();
-        let known: Vec<(String, f64)> = self.ivars().pictures.borrow().iter().map(|(key, (_, width))| (key.clone(), *width)).collect();
+        let known: Vec<(String, f64)> = self.ivars().registry.borrow().widths();
+        // Спрятанных спрашиваем о значках, только если Nook их прячет ради панели или уже снимал.
+        let mut asked: Vec<String> = known.iter().filter_map(|(key, _)| split_key(key)).map(|(app, _)| app.to_string()).collect();
         let ids = self.shroud_ids();
         // Проявленное у `<` приложение подсвечено или открыто: снимок взял бы подсветку.
         let shoot = self.ivars().kept.borrow().is_none();
-        // Приложения панели снимает только проход снимков: в обычном чтении они видны лишь
-        // на ходу — их тащат, прячут или проявляют.
-        let panel_apps = if mode == Mode::Manual { crate::settings::panel_apps() } else { Vec::new() };
+        let panel_apps = if self.mode() == Mode::Manual { crate::settings::panel_apps() } else { Vec::new() };
+        asked.extend(panel_apps.iter().cloned());
         // Иконка, что только встала на место, ещё может долетать после переноса или появления.
         let calm = self.ivars().calm.borrow().clone();
+        let wanted = visibility::wanted();
+        let behind_due = self.ivars().behind_at.get().is_none_or(|at| at.elapsed() >= BEHIND_RETRY);
         thread::spawn(move || {
             if settle {
                 thread::sleep(BAR_SETTLE);
             }
             let icons = agent::icon_layout();
+            let census = census(&icons, wanted.as_deref(), &asked);
+            let open = open_panel_apps(&icons, &panel_apps);
             let anchor = icons.iter().find(|icon| icon.name == ANCHOR_AUTOSAVE).map_or(f64::MAX, |anchor| anchor.x);
+            let unshot = |icon: &&IconWindow| app_of(icon).is_some() && icon.x < anchor && !known.iter().any(|(key, width)| *key == icon.key && *width == icon.width);
             let missing: Vec<IconWindow> = icons
                 .iter()
-                .filter(|icon| icon.onscreen && icon.x < anchor)
-                .filter(|icon| app_of(icon).is_some_and(|app| !panel_apps.iter().any(|panel| panel == app)))
-                .filter(|icon| !known.iter().any(|(key, width)| *key == icon.key && *width == icon.width))
+                .filter(|icon| icon.onscreen)
+                .filter(unshot)
                 .filter(|icon| calm.iter().any(|(key, x, width)| *key == icon.key && *x == icon.x && *width == icon.width))
                 .cloned()
                 .collect();
             let missing = if shoot { missing } else { Vec::new() };
-            let shots = still_shots(shoot_icons(&missing, &ids), &missing);
-            let mut hidden = Vec::new();
-            if shoot && mode == Mode::Auto {
-                hidden = icons
-                    .iter()
-                    .filter(|icon| app_of(icon).is_some() && !icon.onscreen && icon.x < anchor)
-                    .filter(|icon| !known.iter().any(|(key, _)| *key == icon.key))
-                    .map(|icon| icon.key.clone())
-                    .collect();
+            let started = Instant::now();
+            let mut shots = still_shots(shoot_icons(&missing, &ids), &missing);
+            // Список видимых сменился незадолго до снимка или во время него: иконки ещё ехали.
+            if !visibility::calm_since(started, BAR_SETTLE) {
+                shots.clear();
             }
+            let hidden: Vec<String> = if shoot && behind_due {
+                icons.iter().filter(|icon| !icon.onscreen).filter(unshot).map(|icon| icon.key.clone()).collect()
+            } else {
+                Vec::new()
+            };
             on_main(move |controller| {
                 // Отклонённое чтение устарело: его иконки за `»` снимать нельзя.
-                if controller.apply_reading(epoch, icons, shots) && !hidden.is_empty() {
+                if controller.apply_reading(epoch, icons, census, open, shots) && !hidden.is_empty() {
+                    controller.ivars().behind_at.set(Some(Instant::now()));
                     controller.shoot_behind(hidden);
                 }
             });
@@ -275,7 +297,7 @@ impl Controller {
 
     /// Новое чтение строки: вердикт сторожа, картинки, ряды, ограничение, вид панели и
     /// редактора. При нарушенном порядке ряды не трогаются. Ложь — чтение не применено.
-    fn apply_reading(&self, epoch: u64, icons: Vec<IconWindow>, shots: Vec<Shot>) -> bool {
+    fn apply_reading(&self, epoch: u64, icons: Vec<IconWindow>, census: Vec<Census>, open: Vec<String>, shots: Vec<Shot>) -> bool {
         self.ivars().reading.set(false);
         if self.ivars().reread.replace(false) && !self.collapsed() {
             self.read_panel(self.ivars().epoch.get(), true);
@@ -290,6 +312,8 @@ impl Controller {
             return false;
         }
         let icons = windows.icons().to_vec();
+        self.take_census(census);
+        *self.ivars().menus_open.borrow_mut() = open;
         self.keep_shots(shots);
         if self.busy() {
             return false;
@@ -298,17 +322,34 @@ impl Controller {
         self.apply_restriction();
         self.render_panel();
         self.render_editor();
-        self.shoot_panel_if_needed();
         true
     }
 
+    /// Число значков каждого запущенного приложения — в реестр; вышедшие забываются.
+    fn take_census(&self, census: Vec<Census>) {
+        let mut registry = self.ivars().registry.borrow_mut();
+        let running: Vec<String> = census.iter().map(|entry| entry.app.clone()).collect();
+        registry.forget_missing(&running);
+        for entry in census {
+            let before = registry.known(&entry.app);
+            registry.observe(&entry.app, &entry.pids, entry.count);
+            if before != registry.known(&entry.app) {
+                log::debug!("реестр: {} {} (значков {:?})", entry.app, if before { "забыто" } else { "известно" }, entry.count);
+            }
+        }
+    }
+
     fn keep_shots(&self, shots: Vec<Shot>) {
-        let mut pictures = self.ivars().pictures.borrow_mut();
+        let mut registry = self.ivars().registry.borrow_mut();
         for (key, size, image) in shots {
+            let Some((app, index)) = split_key(&key) else { continue };
             match crate::mask::icon(&image, size) {
                 Some(mask) => {
                     log::debug!("панель: снимок {key} {}×{} принят", size.width, size.height);
-                    pictures.insert(key, (mask, size.width));
+                    registry.put(app, index, mask, size.width);
+                    if registry.known(app) {
+                        log::debug!("реестр: {app} известно");
+                    }
                 }
                 None => log::debug!("панель: снимок {key} в брак"),
             }
@@ -349,21 +390,42 @@ impl Controller {
 
     /// Картинки иконок `icons` в их порядке, у которых есть снимок.
     fn pictures_of(&self, icons: &[IconWindow]) -> (Vec<u32>, Vec<Retained<NSImage>>) {
-        let pictures = self.ivars().pictures.borrow();
-        icons
+        let keys: Vec<String> = icons.iter().map(|icon| icon.key.clone()).collect();
+        self.pictures_of_keys(&keys)
+    }
+
+    fn pictures_of_keys(&self, keys: &[String]) -> (Vec<u32>, Vec<Retained<NSImage>>) {
+        let registry = self.ivars().registry.borrow();
+        let found: Vec<(String, Retained<NSImage>)> = keys
             .iter()
-            .filter_map(|icon| pictures.get(&icon.key).map(|(image, _)| (icon.key.clone(), image.clone())))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|(key, image)| (self.id_of(&key), image))
-            .unzip()
+            .filter_map(|key| {
+                let (app, index) = split_key(key)?;
+                registry.shot(app, index).map(|shot| (key.clone(), shot.picture.clone()))
+            })
+            .collect();
+        drop(registry);
+        found.into_iter().map(|(key, image)| (self.id_of(&key), image)).unzip()
+    }
+
+    /// Копии панели. Ручной режим: известные реестру приложения панели в её порядке, значки
+    /// каждого слева направо. Авто: то, что за `»`.
+    fn panel_pictures(&self) -> (Vec<u32>, Vec<Retained<NSImage>>) {
+        if self.mode() == Mode::Auto {
+            return self.pictures_of(&self.rows().panel);
+        }
+        let registry = self.ivars().registry.borrow();
+        let keys: Vec<String> = crate::settings::panel_apps()
+            .iter()
+            .flat_map(|app| (0..registry.shots_of(app).len()).map(move |index| format!("{app}#{index}")))
+            .collect();
+        drop(registry);
+        self.pictures_of_keys(&keys)
     }
 
     /// Панель под строкой: копии иконок панели, пока строка раскрыта и у `<` не стоит
     /// проявленное приложение.
     fn render_panel(&self) {
-        let rows = self.rows();
-        let (ids, images) = self.pictures_of(&rows.panel);
+        let (ids, images) = self.panel_pictures();
         let target: &AnyObject = self.as_ref();
         let mtm = self.mtm();
         let anchor_window = self.items().and_then(|items| items.anchor.button(mtm)).and_then(|button| button.window());
@@ -395,9 +457,8 @@ impl Controller {
         if settings.editor.is_dragging() {
             return;
         }
-        let rows = self.rows();
-        let (panel_ids, panel_images) = self.pictures_of(&rows.panel);
-        let (main_ids, main_images) = self.pictures_of(&rows.main);
+        let (panel_ids, panel_images) = self.panel_pictures();
+        let (main_ids, main_images) = self.pictures_of(&self.rows().main);
         let ids: Vec<Retained<NSNumber>> = panel_ids.iter().chain(&main_ids).map(|id| NSNumber::new_u32(*id)).collect();
         let images: Vec<Retained<NSImage>> = panel_images.into_iter().chain(main_images).collect();
         settings.editor.set_icons(
@@ -511,90 +572,6 @@ impl Controller {
         });
     }
 
-    /// Иконке панели нет снимка или её ещё не видели: приложения панели на миг проявляются
-    /// под шторкой и снимаются. Каждое приложение — не больше одного прохода за запуск.
-    fn shoot_panel_if_needed(&self) {
-        if self.mode() != Mode::Manual || self.collapsed() || !crate::permissions::screen_recording_granted() {
-            return;
-        }
-        let rows = self.rows();
-        let pictures = self.ivars().pictures.borrow();
-        let seen: Vec<&str> = rows.panel.iter().filter_map(app_of).collect();
-        let running = running_bundles();
-        let lacking: Vec<String> = crate::settings::panel_apps()
-            .into_iter()
-            .filter(|app| running.contains(app))
-            .filter(|app| {
-                !seen.contains(&app.as_str())
-                    || rows.panel.iter().any(|icon| app_of(icon) == Some(app.as_str()) && !pictures.contains_key(&icon.key))
-            })
-            .filter(|app| !self.ivars().shot_apps.borrow().contains(app))
-            .collect();
-        drop(pictures);
-        if lacking.is_empty() || self.dispatch(Event::ShootStart) != Effect::StartShoot {
-            return;
-        }
-        self.ivars().shot_apps.borrow_mut().extend(lacking.iter().cloned());
-        let strip = self.panel_strip();
-        let (ids, epoch) = (self.shroud_ids(), self.ivars().epoch.get());
-        log::debug!("панель: проход снимков {lacking:?}");
-        thread::spawn(move || {
-            let cover = strip.and_then(|rect| crate::capture::screen_rect(rect, &ids).map(|image| (image, rect)));
-            on_main_wait(move |controller| {
-                if let (Some((image, rect)), Some(shroud)) = (&cover, controller.ivars().shroud.borrow_mut().as_mut()) {
-                    shroud.show(controller.mtm(), image, *rect);
-                }
-                visibility::release();
-            });
-            thread::sleep(BAR_SETTLE);
-            let icons = agent::icon_layout();
-            let shown: Vec<IconWindow> = icons
-                .iter()
-                .filter(|icon| icon.onscreen && app_of(icon).is_some_and(|app| lacking.iter().any(|wanted| wanted == app)))
-                .cloned()
-                .collect();
-            let shots = still_shots(shoot_icons(&shown, &ids), &shown);
-            // Иконка была, но сдвинулась во время снимка: приложение снимется при следующем
-            // раскрытии. Приложение без иконки в строке больше не снимается.
-            let moved: Vec<String> = shown
-                .iter()
-                .filter(|icon| !shots.iter().any(|(key, ..)| *key == icon.key))
-                .filter_map(|icon| app_of(icon).map(str::to_string))
-                .collect();
-            on_main(move |controller| {
-                controller.ivars().reshoot.borrow_mut().extend(moved);
-                controller.keep_shots(shots);
-                controller.dispatch(Event::ShootDone);
-                if controller.is_current(epoch) {
-                    controller.take_reading(&icons);
-                }
-                controller.apply_restriction();
-                controller.render_panel();
-                controller.render_editor();
-            });
-            thread::sleep(BAR_SETTLE);
-            on_main(|controller| {
-                if let Some(shroud) = controller.ivars().shroud.borrow_mut().as_mut() {
-                    shroud.hide();
-                }
-            });
-        });
-    }
-
-    /// Полоса, где встают приложения панели, когда ограничение снято: от чёлки (или меню
-    /// активного приложения) до основного ряда.
-    fn panel_strip(&self) -> Option<CGRect> {
-        let icons = self.ivars().icons.borrow();
-        let sections = self.ivars().sections.borrow();
-        let right = icons
-            .iter()
-            .find(|icon| app_of(icon).is_some_and(|app| sections.main.iter().any(|main| main == app)))
-            .or_else(|| icons.iter().find(|icon| icon.name == ANCHOR_AUTOSAVE))?
-            .x;
-        let left = self.notch_edge().or_else(agent::app_menu_right).unwrap_or(right - STRIP_FALLBACK_WIDTH).max(0.0);
-        (right > left).then(|| CGRect::new(CGPoint::new(left, 0.0), CGSize::new(right - left, self.bar_height())))
-    }
-
     /// Плитку бросили в редакторе: меняется список приложений панели, строка следует за ним.
     pub(super) fn tile_dropped(&self) {
         if self.mode() != Mode::Manual {
@@ -609,7 +586,7 @@ impl Controller {
                 dropped.push(app.to_string());
             }
         }
-        let present: Vec<String> = self.ivars().icons.borrow().iter().filter_map(app_of).map(str::to_string).collect();
+        let present = running_bundles();
         let panel = layout::edited_panel(&crate::settings::panel_apps(), &dropped, &present);
         log::info!("редактор: панель {panel:?}");
         crate::settings::set_panel_apps(&panel);
@@ -670,6 +647,58 @@ impl Controller {
                 .unwrap_or_else(|| objc2_app_kit::NSStatusBar::systemStatusBar().thickness())
         })
     }
+}
+
+/// Число значков одного запущенного приложения в чтении строки.
+struct Census {
+    app: String,
+    pids: Vec<i32>,
+    /// `None` — приложение спрятано и о своих значках молчит.
+    count: Option<usize>,
+}
+
+/// Запущенные приложения и число их значков. Разрешённое приложение видно в строке целиком,
+/// включая значки за `»`; спрятанное из `asked` — по его собственному Accessibility.
+fn census(icons: &[IconWindow], wanted: Option<&[String]>, asked: &[String]) -> Vec<Census> {
+    let mut apps: Vec<Census> = Vec::new();
+    for app in NSWorkspace::sharedWorkspace().runningApplications().iter() {
+        let Some(bundle) = app.bundleIdentifier().map(|bundle| bundle.to_string()) else { continue };
+        let pid = app.processIdentifier();
+        match apps.iter_mut().find(|entry| entry.app == bundle) {
+            Some(entry) => entry.pids.push(pid),
+            None => apps.push(Census { app: bundle, pids: vec![pid], count: None }),
+        }
+    }
+    for entry in &mut apps {
+        entry.pids.sort();
+        let allowed = wanted.is_none_or(|list| list.contains(&entry.app));
+        entry.count = if allowed {
+            Some(icons.iter().filter(|icon| app_of(icon) == Some(entry.app.as_str())).count())
+        } else if asked.contains(&entry.app) {
+            entry.pids.iter().filter_map(|pid| agent::reported_items(*pid)).reduce(|sum, count| sum + count)
+        } else {
+            None
+        };
+    }
+    apps
+}
+
+/// Приложения панели, видимые в строке, у которых открыто меню какого-нибудь значка.
+fn open_panel_apps(icons: &[IconWindow], panel: &[String]) -> Vec<String> {
+    let mut open: Vec<String> = Vec::new();
+    for icon in icons {
+        let Some(app) = app_of(icon).filter(|app| panel.iter().any(|known| known == app)) else { continue };
+        if !open.iter().any(|known| known == app) && agent::app_item_open(icon.pid, index_of(&icon.key)) {
+            open.push(app.to_string());
+        }
+    }
+    open
+}
+
+/// Приложение и номер значка из ключа `app#номер`.
+fn split_key(key: &str) -> Option<(&str, usize)> {
+    let (app, index) = key.rsplit_once('#')?;
+    Some((app, index.parse().ok()?))
 }
 
 /// Bundle id запущенных приложений, по алфавиту: тот же набор — тот же список ограничения.
@@ -954,6 +983,26 @@ fn menu_open(pid: i32, index: usize, before: &[u32]) -> bool {
     agent::app_item_open(pid, index) || crate::windows::menu_windows_of(pid).iter().any(|id| !before.contains(id))
 }
 
+/// Клик по `<` при открытом меню или всплывающем окне копии: закрывает их клавишей Esc и ждёт
+/// закрытия. Значок, спрятанный с открытым меню, приложение может так и не узнать о закрытии и
+/// больше не открывать меню (Electron).
+fn close_before_collapse(pid: i32, index: usize, before: &[u32]) {
+    if !menu_open(pid, index, before) {
+        log::debug!("копия: клик по `<` — окна уже закрыты");
+        return;
+    }
+    log::debug!("копия: клик по `<` — закрываю окна приложения клавишей Esc");
+    crate::mouse::escape_to(pid);
+    let limit = Instant::now() + ESCAPE_CLOSE_TIMEOUT;
+    while menu_open(pid, index, before) {
+        if Instant::now() > limit {
+            log::warn!("копия: окна приложения не закрылись от Esc");
+            return;
+        }
+        thread::sleep(MENU_POLL);
+    }
+}
+
 /// Ждёт, пока закроются меню иконки и все всплывающие окна приложения. Приложения подменяют
 /// окно меню на лету, поэтому следим за всеми, а не за одним номером.
 /// Клик по `<` прекращает ожидание: строка сворачивается, окно приложения Nook не трогает.
@@ -962,13 +1011,7 @@ fn wait_menus_closed(pid: i32, index: usize, before: &[u32]) {
     let mut quiet = 0;
     while quiet < MENU_CLOSED_POLLS && Instant::now() < limit {
         if PRESS_STOP.load(Ordering::SeqCst) {
-            // Меню закрывается от клика по `<` само, всплывающее окно — нет: его закрывает Esc.
-            if crate::windows::popovers_of(pid).iter().any(|id| !before.contains(id)) {
-                log::debug!("копия: клик по `<` — закрываю всплывающее окно клавишей Esc");
-                crate::mouse::escape_to(pid);
-            } else {
-                log::debug!("копия: клик по `<` — не жду окно");
-            }
+            close_before_collapse(pid, index, before);
             return;
         }
         quiet = if menu_open(pid, index, before) { 0 } else { quiet + 1 };
