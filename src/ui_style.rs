@@ -26,9 +26,18 @@ pub struct EditorMetrics {
     /// Высота рамки ряда в одну строку.
     pub row_height: f64,
     pub row_gap: f64,
+    /// Высота серой подписи под рядом.
+    pub note_height: f64,
     pub padding: f64,
     pub icon_spacing: f64,
 }
+
+/// Скругление рамки ряда редактора — как у системной рамки `NSBox` в macOS 27.
+pub const ROW_CORNER_RADIUS: f64 = 12.0;
+/// Толщина подсветки ряда, принимающего иконку.
+pub const DROP_BORDER_WIDTH: f64 = 2.0;
+/// Заливка подсветки: акцентный цвет с этой прозрачностью.
+pub const DROP_FILL_ALPHA: f64 = 0.08;
 
 pub fn standard_spacing(mtm: MainThreadMarker) -> f64 {
     NSStackView::new(mtm).spacing()
@@ -116,12 +125,14 @@ pub fn editor_metrics(mtm: MainThreadMarker) -> EditorMetrics {
     let font = section_font();
     let text_height = font.ascender() - font.descender() + font.leading();
     let line_height = NSStatusBar::systemStatusBar().thickness();
+    let note = footer_font();
     EditorMetrics {
         title_height: text_height + spacing,
         title_gap: spacing,
         line_height,
         row_height: line_height + spacing * 2.0,
         row_gap: spacing * 2.0,
+        note_height: note.ascender() - note.descender() + note.leading(),
         padding: spacing,
         icon_spacing: spacing,
     }

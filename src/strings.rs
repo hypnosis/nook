@@ -202,6 +202,13 @@ pub fn editor_panel(lang: Lang) -> &'static str {
 }
 
 
+pub fn editor_main_note(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "To rearrange icons, hold ⌘ and drag them in the menu bar.",
+        Lang::Ru => "Чтобы изменить порядок значков, перетащите их в строке меню, удерживая ⌘.",
+    }
+}
+
 pub fn editor_hint(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Drag icons between rows.",

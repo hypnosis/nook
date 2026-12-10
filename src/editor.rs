@@ -1,7 +1,8 @@
 //! Редактор рядов «Основной ряд» и «Панель»: клоны иконок перетаскиваются мышью.
 //!
 //! Иконки идут слева направо и переносятся на следующую строку рамки, порядок
-//! сквозной. Индексы: иконки панели слева направо −n…−1, разделитель панели — 0,
+//! сквозной. Основной ряд повторяет строку меню: место в нём не выбирается, порядок
+//! меняется только в самой строке. Индексы: иконки панели слева направо −n…−1, разделитель панели — 0,
 //! иконки основного ряда слева направо 1…m.
 
 use std::cell::{Cell, OnceCell, RefCell};
@@ -44,7 +45,11 @@ struct Slot {
 pub struct EditorIvars {
     rows: RefCell<[Vec<Tile>; 2]>,
     titles: [Retained<NSTextField>; 2],
+    /// Серая подпись под основным рядом.
+    note: Retained<NSTextField>,
     boxes: [Retained<NSBox>; 2],
+    /// Подсветка ряда, который примет иконку из другого ряда.
+    targets: [Retained<NSBox>; 2],
     row_frames: RefCell<[NSRect; 2]>,
     height: OnceCell<Retained<NSLayoutConstraint>>,
     laid_out_width: Cell<f64>,
@@ -147,16 +152,33 @@ impl EditorView {
             label.setFont(Some(&ui_style::section_font()));
             label
         });
+        let note = NSTextField::labelWithString(&NSString::from_str(strings::editor_main_note(lang)), mtm);
+        note.setFont(Some(&ui_style::footer_font()));
+        note.setTextColor(Some(&ui_style::secondary_label_color()));
         let boxes = std::array::from_fn(|_| {
             let backing = NSBox::new(mtm);
             backing.setBoxType(NSBoxType::Primary);
             backing.setTitlePosition(NSTitlePosition::NoTitle);
             backing
         });
+        let targets = std::array::from_fn(|_| {
+            let accent = NSColor::controlAccentColor();
+            let target = NSBox::new(mtm);
+            target.setBoxType(NSBoxType::Custom);
+            target.setTitlePosition(NSTitlePosition::NoTitle);
+            target.setBorderColor(&accent);
+            target.setBorderWidth(ui_style::DROP_BORDER_WIDTH);
+            target.setCornerRadius(ui_style::ROW_CORNER_RADIUS);
+            target.setFillColor(&accent.colorWithAlphaComponent(ui_style::DROP_FILL_ALPHA));
+            target.setHidden(true);
+            target
+        });
         let this = mtm.alloc().set_ivars(EditorIvars {
             rows: RefCell::new([Vec::new(), Vec::new()]),
             titles,
+            note,
             boxes,
+            targets,
             row_frames: RefCell::new([NSRect::ZERO; 2]),
             height: OnceCell::new(),
             laid_out_width: Cell::new(width),
@@ -165,10 +187,12 @@ impl EditorView {
         });
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, 0.0));
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
-        for (title, backing) in this.ivars().titles.iter().zip(&this.ivars().boxes) {
+        for ((title, backing), target) in this.ivars().titles.iter().zip(&this.ivars().boxes).zip(&this.ivars().targets) {
             this.addSubview(title);
             this.addSubview(backing);
+            this.addSubview(target);
         }
+        this.addSubview(&this.ivars().note);
         this.setTranslatesAutoresizingMaskIntoConstraints(false);
         let height = this.heightAnchor().constraintEqualToConstant(0.0);
         height.setActive(true);
@@ -255,7 +279,7 @@ impl EditorView {
         let mut top = 0.0;
         for (row, tiles) in rows.iter().enumerate() {
             let mut sizes: Vec<NSSize> = tiles.iter().map(|tile| tile_size(tile, metrics)).collect();
-            let gap = drag.as_ref().filter(|drag| drag.target.0 == row);
+            let gap = drag.as_ref().filter(|drag| drag.target.0 == row && opens_gap(drag));
             if let Some(drag) = gap {
                 sizes.insert(drag.target.1, tile_size(&drag.tile, metrics));
             }
@@ -275,6 +299,9 @@ impl EditorView {
                 animated,
             );
             place(&self.ivars().boxes[row], frame, animated);
+            let target = &self.ivars().targets[row];
+            target.setFrame(frame);
+            target.setHidden(!drag.as_ref().is_some_and(|drag| drag.target.0 == row && drag.origin.0 != row));
             let placed = slots
                 .iter()
                 .zip(&sizes)
@@ -289,7 +316,13 @@ impl EditorView {
                 place(&tile.image, NSRect::new(NSPoint::new(slot.x, y), *size), animated);
             }
             frames[row] = frame;
-            top = box_top + frame.size.height + metrics.row_gap;
+            top = box_top + frame.size.height;
+            if row == MAIN {
+                let note = NSRect::new(NSPoint::new(0.0, top + metrics.padding), NSSize::new(width, metrics.note_height));
+                place(&self.ivars().note, note, animated);
+                top = note.origin.y + note.size.height;
+            }
+            top += metrics.row_gap;
         }
         *self.ivars().row_frames.borrow_mut() = frames;
         let height = frames[PANEL].origin.y + frames[PANEL].size.height;
@@ -300,10 +333,15 @@ impl EditorView {
         }
     }
 
-    /// Куда встанет иконка, отпущенная в `point`: ряд и место среди остальных.
+    /// Куда встанет иконка, отпущенная в `point`: ряд и место среди остальных. В основном
+    /// ряду места нет: своя иконка остаётся где была, из панели — встаёт в конец до чтения строки.
     fn target_at(&self, point: NSPoint) -> (usize, usize) {
         let row = self.row_at(point.y);
         let rows = self.ivars().rows.borrow();
+        if row == MAIN {
+            let origin = self.ivars().drag.borrow().as_ref().map(|drag| drag.origin);
+            return origin.filter(|origin| origin.0 == MAIN).unwrap_or((MAIN, rows[MAIN].len()));
+        }
         let metrics = &self.ivars().metrics;
         let sizes: Vec<NSSize> = rows[row].iter().map(|tile| tile_size(tile, metrics)).collect();
         let (slots, lines) = flow(sizes.iter().map(|size| size.width), self.bounds().size.width, metrics);
@@ -335,6 +373,12 @@ impl EditorView {
     fn location(&self, event: &NSEvent) -> NSPoint {
         self.convertPoint_fromView(event.locationInWindow(), None)
     }
+}
+
+/// Расступаются ли иконки под перетаскиваемой: в панели всегда, в основном ряду — только
+/// своё прежнее место.
+fn opens_gap(drag: &Drag) -> bool {
+    drag.target.0 == PANEL || drag.target == drag.origin
 }
 
 /// Места иконок шириной `widths` слева направо: не влезшая в `width` переносится
