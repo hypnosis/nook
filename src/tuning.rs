@@ -66,6 +66,8 @@ pub const MENU_CLOSED_POLLS: u32 = 6;
 
 /// Столько строка перекладывается после смены ширины элемента Nook.
 pub const BAR_SETTLE: Duration = Duration::from_millis(350);
+/// Через сколько после открытия панели сверять её значки: панель уже показана из кэша.
+pub const PANEL_CHECK_DELAY: Duration = Duration::from_millis(500);
 /// Значки за `»` без картинки снимаются не чаще этого: каждое нажатие `»` двигает строку.
 pub const BEHIND_RETRY: Duration = Duration::from_secs(5);
 /// Столько иконки выходят из-за `»` после её нажатия и уходят обратно.

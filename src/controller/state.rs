@@ -22,6 +22,8 @@ pub enum Event {
     AnchorClick,
     /// Таймер автосворачивания дожил: мышь ушла.
     Timer,
+    /// Клик в другом приложении вне строки меню.
+    ClickOutside,
     /// Клик по копии в панели; `reveal` — ручной режим.
     CloneClick { reveal: bool },
     /// Нажатие закончилось; `kept` — не нажалось, приложение остаётся у `<`.
@@ -60,7 +62,7 @@ pub fn next(bar: Bar, event: Event) -> (Bar, Effect) {
         (Collapsed, AnchorClick) => (Expanded, Effect::Expand),
         (Collapsed, _) => (Collapsed, Effect::None),
 
-        (Expanded | Kept, AnchorClick | Timer) => (bar, Effect::Collapse),
+        (Expanded | Kept, AnchorClick | Timer | ClickOutside) => (bar, Effect::Collapse),
         // Меню оставленного приложения закрыли: оно больше не держится у `<`.
         (Expanded | Kept, KeptClosed) => (Expanded, Effect::Collapse),
         (Expanded | Kept, CloneClick { reveal }) => (Pressing { reveal, collapse: false }, Effect::StartPress),
@@ -70,6 +72,8 @@ pub fn next(bar: Bar, event: Event) -> (Bar, Effect) {
         // Пользователь главнее открытого окна: строка сворачивается, окно Nook не трогает.
         (Pressing { reveal, .. }, AnchorClick) => (Pressing { reveal, collapse: true }, Effect::StopPress),
         (Pressing { .. }, Timer) => (bar, Effect::RearmTimer),
+        // Клик мимо сам закрывает меню копии: нажатие не прерывается, строка свернётся после.
+        (Pressing { reveal, .. }, ClickOutside) => (Pressing { reveal, collapse: true }, Effect::None),
         (Pressing { reveal, collapse }, PressDone { kept }) => match (kept, collapse || reveal) {
             (true, _) if !collapse => (Kept, Effect::Keep),
             (_, true) => (Expanded, Effect::Collapse),
@@ -78,7 +82,7 @@ pub fn next(bar: Bar, event: Event) -> (Bar, Effect) {
         (Pressing { .. }, _) => (bar, Effect::None),
 
         // Проход короткий и снимает ограничение: просьба свернуть ждёт его конца.
-        (Shooting { .. }, AnchorClick) => (Shooting { collapse: true }, Effect::None),
+        (Shooting { .. }, AnchorClick | ClickOutside) => (Shooting { collapse: true }, Effect::None),
         (Shooting { .. }, Timer) => (bar, Effect::RearmTimer),
         (Shooting { collapse }, ShootDone) => (Expanded, if collapse { Effect::Collapse } else { Effect::None }),
         (Shooting { .. }, _) => (bar, Effect::None),
@@ -119,6 +123,19 @@ mod tests {
     #[test]
     fn closed_kept_app_leaves_kept_state() {
         assert_eq!(next(Bar::Kept, Event::KeptClosed), (Bar::Expanded, Effect::Collapse));
+    }
+
+    #[test]
+    fn click_outside_collapses_expanded_bar() {
+        assert_eq!(next(Bar::Expanded, Event::ClickOutside), (Bar::Expanded, Effect::Collapse));
+    }
+
+    #[test]
+    fn click_outside_collapses_after_press_without_stopping_it() {
+        let pressing = Bar::Pressing { reveal: false, collapse: false };
+        let (bar, effect) = next(pressing, Event::ClickOutside);
+        assert_eq!(effect, Effect::None);
+        assert_eq!(next(bar, Event::PressDone { kept: false }), (Bar::Expanded, Effect::Collapse));
     }
 
     #[test]

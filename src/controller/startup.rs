@@ -25,6 +25,7 @@ impl Controller {
         *self.ivars().items.borrow_mut() = Some(items);
         self.ivars().bar.set(super::state::Bar::Expanded);
         self.setup_panel();
+        self.load_icons();
 
         // Размещение элемента приходит как NSWindowDidMoveNotification: macOS шлёт его, когда
         // элемент получает настоящую координату.

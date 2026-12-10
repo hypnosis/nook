@@ -3,10 +3,11 @@
 
 use std::collections::HashMap;
 
-/// Картинка значка и ширина, при которой она снята.
+/// Картинка значка, ширина, при которой она снята, и отпечаток её пикселей.
 pub struct Shot<P> {
     pub picture: P,
     pub width: f64,
+    pub print: u64,
 }
 
 /// Что Nook знает о запущенном приложении.
@@ -24,11 +25,13 @@ pub struct Registry<P> {
     /// Картинки по приложению и номеру значка: переживают перезапуск приложения.
     shots: HashMap<(String, usize), Shot<P>>,
     live: HashMap<String, Live>,
+    /// Картинки менялись с прошлого сохранения на диск.
+    changed: bool,
 }
 
 impl<P> Default for Registry<P> {
     fn default() -> Self {
-        Self { shots: HashMap::new(), live: HashMap::new() }
+        Self { shots: HashMap::new(), live: HashMap::new(), changed: false }
     }
 }
 
@@ -62,6 +65,7 @@ impl<P> Registry<P> {
         live.count = Some(count);
         if count > 0 && self.cached(app) != count {
             self.shots.retain(|(owner, _), _| owner != app);
+            self.changed = true;
         }
     }
 
@@ -70,9 +74,30 @@ impl<P> Registry<P> {
         self.live.retain(|app, _| running.contains(app));
     }
 
-    /// Снимок значка `index` приложения `app`.
-    pub fn put(&mut self, app: &str, index: usize, picture: P, width: f64) {
-        self.shots.insert((app.to_string(), index), Shot { picture, width });
+    /// Снимок значка `index` приложения `app`. Ложь — картинка та же, что была.
+    pub fn put(&mut self, app: &str, index: usize, picture: P, width: f64, print: u64) -> bool {
+        let key = (app.to_string(), index);
+        let same = self.shots.get(&key).is_some_and(|shot| shot.print == print && shot.width == width);
+        if !same {
+            self.shots.insert(key, Shot { picture, width, print });
+            self.changed = true;
+        }
+        !same
+    }
+
+    /// Картинка из кэша на диске: не считается изменением.
+    pub fn restore(&mut self, app: &str, index: usize, picture: P, width: f64, print: u64) {
+        self.shots.insert((app.to_string(), index), Shot { picture, width, print });
+    }
+
+    /// Менялись ли картинки с прошлого вызова: пора сохранить на диск.
+    pub fn take_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
+    }
+
+    /// Все картинки: приложение, номер и снимок.
+    pub fn all_shots(&self) -> impl Iterator<Item = (&str, usize, &Shot<P>)> {
+        self.shots.iter().map(|((app, index), shot)| (app.as_str(), *index, shot))
     }
 
     /// Картинка значка `index` приложения `app`, известного или нет.
@@ -159,9 +184,9 @@ mod tests {
     fn known_only_when_every_item_is_shot() {
         let mut registry = Registry::<u8>::default();
         settle(&mut registry, "docker", &[10], 2);
-        registry.put("docker", 0, 1, 30.0);
+        registry.put("docker", 0, 1, 30.0, 0);
         assert!(!registry.known("docker"));
-        registry.put("docker", 1, 2, 30.0);
+        registry.put("docker", 1, 2, 30.0, 0);
         assert!(registry.known("docker"));
         assert_eq!(registry.shots_of("docker").len(), 2);
     }
@@ -170,7 +195,7 @@ mod tests {
     fn silent_app_keeps_its_count() {
         let mut registry = Registry::<u8>::default();
         settle(&mut registry, "drive", &[10], 1);
-        registry.put("drive", 0, 1, 32.0);
+        registry.put("drive", 0, 1, 32.0, 0);
         registry.observe("drive", &[10], None);
         assert!(registry.known("drive"));
     }
@@ -179,7 +204,7 @@ mod tests {
     fn restart_is_unknown_until_seen() {
         let mut registry = Registry::<u8>::default();
         settle(&mut registry, "drive", &[10], 1);
-        registry.put("drive", 0, 1, 32.0);
+        registry.put("drive", 0, 1, 32.0, 0);
         registry.observe("drive", &[20], None);
         assert!(!registry.known("drive"));
     }
@@ -188,7 +213,7 @@ mod tests {
     fn restart_with_same_count_keeps_pictures() {
         let mut registry = Registry::<u8>::default();
         settle(&mut registry, "docker", &[10], 1);
-        registry.put("docker", 0, 7, 45.0);
+        registry.put("docker", 0, 7, 45.0, 0);
         settle(&mut registry, "docker", &[20], 1);
         assert!(registry.known("docker"));
         assert_eq!(registry.shots_of("docker")[0].picture, 7);
@@ -198,7 +223,7 @@ mod tests {
     fn new_count_wipes_pictures() {
         let mut registry = Registry::<u8>::default();
         settle(&mut registry, "docker", &[10], 1);
-        registry.put("docker", 0, 7, 45.0);
+        registry.put("docker", 0, 7, 45.0, 0);
         settle(&mut registry, "docker", &[10], 2);
         assert!(!registry.known("docker"));
         assert!(registry.shot("docker", 0).is_none());
@@ -208,17 +233,36 @@ mod tests {
     fn one_odd_read_changes_nothing() {
         let mut registry = Registry::<u8>::default();
         settle(&mut registry, "docker", &[10], 1);
-        registry.put("docker", 0, 7, 45.0);
+        registry.put("docker", 0, 7, 45.0, 0);
         registry.observe("docker", &[10], Some(2));
         registry.observe("docker", &[10], Some(1));
         assert!(registry.known("docker"));
     }
 
     #[test]
+    fn same_picture_is_not_a_change() {
+        let mut registry = Registry::<u8>::default();
+        assert!(registry.put("drive", 0, 1, 32.0, 7));
+        assert!(registry.take_changed());
+        assert!(!registry.put("drive", 0, 2, 32.0, 7));
+        assert!(!registry.take_changed());
+        assert!(registry.put("drive", 0, 3, 32.0, 8));
+        assert!(registry.take_changed());
+    }
+
+    #[test]
+    fn restored_picture_is_not_a_change() {
+        let mut registry = Registry::<u8>::default();
+        registry.restore("drive", 0, 1, 32.0, 7);
+        assert!(!registry.take_changed());
+        assert!(!registry.put("drive", 0, 2, 32.0, 7));
+    }
+
+    #[test]
     fn zero_items_keep_pictures() {
         let mut registry = Registry::<u8>::default();
         settle(&mut registry, "docker", &[10], 1);
-        registry.put("docker", 0, 7, 45.0);
+        registry.put("docker", 0, 7, 45.0, 0);
         settle(&mut registry, "docker", &[10], 0);
         assert!(!registry.known("docker"));
         settle(&mut registry, "docker", &[10], 1);
@@ -229,7 +273,7 @@ mod tests {
     fn width_is_listed_for_reshoot_and_app_stays_known() {
         let mut registry = Registry::<u8>::default();
         settle(&mut registry, "clock", &[10], 1);
-        registry.put("clock", 0, 1, 40.0);
+        registry.put("clock", 0, 1, 40.0, 0);
         assert_eq!(registry.widths(), vec![("clock#0".to_string(), 40.0)]);
         assert!(registry.known("clock"));
     }
@@ -238,7 +282,7 @@ mod tests {
     fn quit_app_is_forgotten_pictures_stay() {
         let mut registry = Registry::<u8>::default();
         settle(&mut registry, "docker", &[10], 1);
-        registry.put("docker", 0, 7, 45.0);
+        registry.put("docker", 0, 7, 45.0, 0);
         registry.forget_missing(&apps(&["ollama"]));
         assert!(!registry.known("docker"));
         settle(&mut registry, "docker", &[20], 1);
@@ -249,7 +293,7 @@ mod tests {
     fn expanded_bar_hides_only_known_panel_apps() {
         let mut registry = Registry::<u8>::default();
         settle(&mut registry, "docker", &[10], 1);
-        registry.put("docker", 0, 1, 45.0);
+        registry.put("docker", 0, 1, 45.0, 0);
         settle(&mut registry, "drive", &[11], 1);
         let running = apps(&["docker", "drive", "ollama"]);
         let panel = apps(&["docker", "drive"]);
@@ -260,7 +304,7 @@ mod tests {
     fn open_menu_keeps_app_allowed() {
         let mut registry = Registry::<u8>::default();
         settle(&mut registry, "docker", &[10], 1);
-        registry.put("docker", 0, 1, 45.0);
+        registry.put("docker", 0, 1, 45.0, 0);
         let running = apps(&["docker"]);
         let panel = apps(&["docker"]);
         assert_eq!(registry.allowed_expanded(&running, &panel, &running, &running), running);

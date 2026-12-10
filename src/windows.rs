@@ -20,6 +20,16 @@ pub fn popup_menus_of(pid: i32) -> Vec<u32> {
     windows_of(pid, |layer| layer == POPUP_MENU_LAYER)
 }
 
+/// Открыто ли на экране всплывающее меню любого приложения.
+pub fn any_popup_menu() -> bool {
+    window_list(CGWindowListOption::OptionOnScreenOnly, kCGNullWindowID).is_some_and(|list| {
+        list.iter().any(|info| {
+            number(&info, ns_string!("kCGWindowLayer")).is_some_and(|layer| layer.intValue() == POPUP_MENU_LAYER)
+                && number(&info, ns_string!("kCGWindowAlpha")).is_some_and(|alpha| alpha.doubleValue() > 0.0)
+        })
+    })
+}
+
 /// Обычные окна процесса `pid` на экране: окна, которые приложение открывает как программа.
 pub fn app_windows_of(pid: i32) -> Vec<u32> {
     windows_of(pid, |layer| layer == 0)

@@ -17,6 +17,7 @@ mod mouse;
 mod onboarding;
 mod panel;
 mod registry;
+mod icon_cache;
 mod editor;
 mod permissions;
 mod settings;

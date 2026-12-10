@@ -34,9 +34,10 @@ const COLOR_CHROMA: u8 = 60;
 /// Доля цветных пикселей среди сплошных, с которой иконка цветная.
 const COLOR_SHARE: f64 = 0.15;
 
-/// Иконка без фона строки. Брак — пустой снимок или полоса по верхнему или нижнему краю:
-/// тогда `None`, прежняя картинка остаётся.
-pub fn icon(image: &CGImage, size: NSSize) -> Option<Retained<NSImage>> {
+/// Иконка без фона строки и отпечаток её пикселей: одинаковый отпечаток — та же картинка.
+/// Брак — пустой снимок или полоса по верхнему или нижнему краю: тогда `None`, прежняя
+/// картинка остаётся.
+pub fn icon(image: &CGImage, size: NSSize) -> Option<(Retained<NSImage>, u64)> {
     let mut pixels = Pixels::from_cg(image)?;
     pixels.remove_background()?;
     if pixels.is_empty() || pixels.has_edge_stripe() {
@@ -46,9 +47,10 @@ pub fn icon(image: &CGImage, size: NSSize) -> Option<Retained<NSImage>> {
     if template {
         pixels.drop_color();
     }
+    let print = pixels.print();
     let image = pixels.render(size)?;
     image.setTemplate(template);
-    Some(image)
+    Some((image, print))
 }
 
 /// Пиксели снимка в RGBA с умноженной альфой.
@@ -168,6 +170,13 @@ impl Pixels {
     fn has_edge_stripe(&self) -> bool {
         let limit = (self.width as f64 * EDGE_STRIPE) as usize;
         [0, self.height - 1].iter().any(|&y| self.solid_in_row(y) > limit)
+    }
+
+    fn print(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (self.width, self.height, &self.data).hash(&mut hasher);
+        hasher.finish()
     }
 
     fn render(&mut self, size: NSSize) -> Option<Retained<NSImage>> {

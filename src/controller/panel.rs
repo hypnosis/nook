@@ -34,7 +34,7 @@ use crate::panel::Panel;
 use crate::shroud::Shroud;
 use crate::status_bar::ANCHOR_AUTOSAVE;
 use crate::tuning::{
-    BAR_SETTLE, MENU_CLOSED_POLLS, MENU_MAX_OPEN, ESCAPE_CLOSE_TIMEOUT, MENU_POLL, BEHIND_RETRY, OVERFLOW_SETTLE, PRESS_APPEAR_TIMEOUT, REVEAL_TIMEOUT,
+    BAR_SETTLE, MENU_CLOSED_POLLS, MENU_MAX_OPEN, ESCAPE_CLOSE_TIMEOUT, MENU_POLL, BEHIND_RETRY, OVERFLOW_SETTLE, PANEL_CHECK_DELAY, PRESS_APPEAR_TIMEOUT, REVEAL_TIMEOUT,
 };
 use crate::visibility;
 
@@ -210,6 +210,87 @@ impl Controller {
         // Готовые картинки показываются сразу, чтение строки только обновит панель.
         self.render_panel();
         self.read_panel(epoch, true);
+        thread::spawn(move || {
+            thread::sleep(PANEL_CHECK_DELAY);
+            on_main(move |controller| controller.check_panel_icons(epoch));
+        });
+    }
+
+    /// Одна сверка на открытие панели: приложения панели на миг показываются под шторкой,
+    /// снимаются, изменившиеся картинки заменяются. Мышь в строке, открыто меню или строка
+    /// занята — сверки нет до следующего открытия.
+    fn check_panel_icons(&self, epoch: u64) {
+        if !self.is_current(epoch) || self.mode() != Mode::Manual || !restricts() || !crate::permissions::screen_recording_granted() {
+            return;
+        }
+        if self.ivars().bar.get() != super::state::Bar::Expanded || crate::auto_collapse::mouse_in_menu_bar_strip(self.mtm()) {
+            log::debug!("панель: сверка пропущена — строка занята или мышь в строке");
+            return;
+        }
+        let running = running_bundles();
+        let apps: Vec<String> = crate::settings::panel_apps().into_iter().filter(|app| running.contains(app)).collect();
+        if apps.is_empty() || crate::windows::any_popup_menu() {
+            return;
+        }
+        let Some(strip) = self.left_strip() else { return };
+        if self.dispatch(Event::ShootStart) != Effect::StartShoot {
+            return;
+        }
+        let ids = self.shroud_ids();
+        thread::spawn(move || {
+            let Some(cover) = crate::capture::screen_rect(strip, &ids) else {
+                on_main(move |controller| controller.check_done(epoch, Vec::new(), None));
+                return;
+            };
+            on_main_wait(move |controller| {
+                if let Some(shroud) = controller.ivars().shroud.borrow_mut().as_mut() {
+                    shroud.show(controller.mtm(), &cover, strip);
+                }
+                visibility::release();
+            });
+            thread::sleep(BAR_SETTLE);
+            let icons = agent::icon_layout();
+            let shown: Vec<IconWindow> = icons
+                .iter()
+                .filter(|icon| icon.onscreen && app_of(icon).is_some_and(|app| apps.iter().any(|panel| panel == app)))
+                .cloned()
+                .collect();
+            log::debug!("панель: сверка под шторкой, снимаю {}", shown.len());
+            let shots = still_shots(shoot_icons(&shown, &ids), &shown);
+            let census = census(&icons, None, &[]);
+            on_main(move |controller| controller.check_done(epoch, shots, Some(census)));
+            thread::sleep(BAR_SETTLE);
+            on_main(|controller| {
+                if let Some(shroud) = controller.ivars().shroud.borrow_mut().as_mut() {
+                    shroud.hide();
+                }
+            });
+        });
+    }
+
+    /// Сверка готова: картинки и число значков — в реестр, строка — по ограничению раскрытой
+    /// строки. Пока сверяли, попросили свернуть — сворачивается.
+    fn check_done(&self, epoch: u64, shots: Vec<Shot>, census: Option<Vec<Census>>) {
+        if let Some(census) = census {
+            self.take_census(census);
+        }
+        self.keep_shots(shots);
+        self.dispatch(Event::ShootDone);
+        if self.collapsed() {
+            return;
+        }
+        self.apply_restriction();
+        self.render_panel();
+        self.render_editor();
+        self.read_panel(epoch, true);
+    }
+
+    /// Полоса строки левее `<`, где встают значки, когда ограничение снято: от чёлки или от
+    /// левого края экрана.
+    fn left_strip(&self) -> Option<CGRect> {
+        let right = self.ivars().icons.borrow().iter().find(|icon| icon.name == ANCHOR_AUTOSAVE)?.x;
+        let left = self.notch_edge().unwrap_or(0.0).min(right);
+        (right > left).then(|| CGRect::new(CGPoint::new(left, 0.0), CGSize::new(right - left, self.bar_height())))
     }
 
     /// Строка сворачивается: панель прячется, ряды берутся из чтения `icons`, сделанного при
@@ -220,6 +301,7 @@ impl Controller {
         if let Some(panel) = self.ivars().panel.borrow_mut().as_mut() {
             panel.hide();
         }
+        self.save_icons(false);
         if restricts() {
             self.take_reading(icons);
             self.apply_restriction();
@@ -325,6 +407,25 @@ impl Controller {
         true
     }
 
+    /// Сохраняет картинки на диск, если они менялись; `always` — при выходе, на всякий случай.
+    pub(super) fn save_icons(&self, always: bool) {
+        let mut registry = self.ivars().registry.borrow_mut();
+        if !registry.take_changed() && !always {
+            return;
+        }
+        crate::icon_cache::save(registry.all_shots().map(|(app, index, shot)| (app, index, &*shot.picture, shot.print)));
+    }
+
+    /// Картинки с диска — в реестр, один раз на старте.
+    pub(super) fn load_icons(&self) {
+        let cached = crate::icon_cache::load();
+        log::debug!("кэш значков: прочитано {}", cached.len());
+        let mut registry = self.ivars().registry.borrow_mut();
+        for icon in cached {
+            registry.restore(&icon.app, icon.index, icon.picture, icon.width, icon.print);
+        }
+    }
+
     /// Число значков каждого запущенного приложения — в реестр; вышедшие забываются.
     fn take_census(&self, census: Vec<Census>) {
         let mut registry = self.ivars().registry.borrow_mut();
@@ -344,9 +445,10 @@ impl Controller {
         for (key, size, image) in shots {
             let Some((app, index)) = split_key(&key) else { continue };
             match crate::mask::icon(&image, size) {
-                Some(mask) => {
-                    log::debug!("панель: снимок {key} {}×{} принят", size.width, size.height);
-                    registry.put(app, index, mask, size.width);
+                Some((mask, print)) => {
+                    if registry.put(app, index, mask, size.width, print) {
+                        log::debug!("панель: снимок {key} {}×{} новый", size.width, size.height);
+                    }
                     if registry.known(app) {
                         log::debug!("реестр: {app} известно");
                     }
@@ -490,8 +592,9 @@ impl Controller {
         PRESS_STOP.store(false, Ordering::SeqCst);
         let (ids, height) = (self.shroud_ids(), self.bar_height());
         if !reveal {
+            let expected = split_key(&key).and_then(|(app, _)| self.ivars().registry.borrow().count(app));
             thread::spawn(move || {
-                press(&key, &ids, height);
+                press(&key, expected, &ids, height);
                 on_main(|controller| controller.press_done(None));
             });
             return;
@@ -501,6 +604,7 @@ impl Controller {
             return;
         };
         self.hide_panel();
+        let expected = self.ivars().registry.borrow().count(&app);
         let list = layout::revealed(&self.ivars().sections.borrow(), &app);
         log::debug!("копия: проявляю {app}");
         visibility::hold(list, move |ok| {
@@ -512,7 +616,7 @@ impl Controller {
                 return;
             }
             thread::spawn(move || {
-                let kept = press_revealed(&key);
+                let kept = press_revealed(&key, expected);
                 on_main(move |controller| controller.press_done(kept));
             });
         });
@@ -695,6 +799,15 @@ fn open_panel_apps(icons: &[IconWindow], panel: &[String]) -> Vec<String> {
     open
 }
 
+/// Совпадает ли число значков приложения в строке с реестром. Нет — нажимать по номеру нельзя.
+fn count_matches(key: &str, shown: usize, expected: Option<usize>) -> bool {
+    let matches = expected.is_none_or(|count| count == shown);
+    if !matches {
+        log::debug!("копия: {key} — значков в строке {shown}, в реестре {expected:?}, не нажимаю");
+    }
+    matches
+}
+
 /// Приложение и номер значка из ключа `app#номер`.
 fn split_key(key: &str) -> Option<(&str, usize)> {
     let (app, index) = key.rsplit_once('#')?;
@@ -750,9 +863,19 @@ fn shoot_icons(icons: &[IconWindow], ids: &ShroudIds) -> Vec<Shot> {
 }
 
 /// Нажимает проявленную у `<` иконку `key` через Accessibility, как только она нарисовалась,
-/// и ждёт, пока закроются её меню. Нажать не вышло — отдаёт приложение: оно остаётся у `<`.
-fn press_revealed(key: &str) -> Option<Kept> {
-    let Some(icon) = wait_revealed(key) else {
+/// и ждёт, пока закроются её меню. Нажать не вышло или значков у приложения не столько, сколько
+/// в реестре (`expected`), — отдаёт приложение: оно остаётся у `<`, реестр его переснимет.
+fn press_revealed(key: &str, expected: Option<usize>) -> Option<Kept> {
+    let icon = wait_revealed(key);
+    let icons = agent::icon_layout();
+    let (app, _) = split_key(key)?;
+    let own: Vec<&IconWindow> = icons.iter().filter(|icon| icon.onscreen && app_of(icon) == Some(app)).collect();
+    if !count_matches(key, own.len(), expected) {
+        let first = own.first()?;
+        let before = crate::windows::menu_windows_of(first.pid);
+        return Some(Kept { app: app.to_string(), pid: first.pid, index: index_of(&first.key), before, opened: false });
+    }
+    let Some(icon) = icon else {
         log::warn!("копия: {key} не проявилась");
         return None;
     };
@@ -802,13 +925,18 @@ fn still_shots(shots: Vec<Shot>, shown: &[IconWindow]) -> Vec<Shot> {
 }
 
 /// Нажимает настоящую иконку с ключом `key` и ждёт, пока закроется её окно. Путь авто: иконка
-/// за `»` сначала выходит нажатием `»`.
-fn press(key: &str, ids: &ShroudIds, height: f64) {
+/// за `»` сначала выходит нажатием `»`. Значков у приложения не столько, сколько в реестре
+/// (`expected`), — не нажимает: номер мог указывать на другой значок.
+fn press(key: &str, expected: Option<usize>, ids: &ShroudIds, height: f64) {
     let icons = agent::icon_layout();
     let Some(icon) = icons.iter().find(|icon| icon.key == key).cloned() else {
         log::warn!("копия: иконки {key} в строке нет");
         return;
     };
+    let own = icons.iter().filter(|other| app_of(other).is_some() && app_of(other) == app_of(&icon)).count();
+    if !count_matches(key, own, expected) {
+        return;
+    }
     if icon.onscreen {
         press_and_wait(&icon);
         return;

@@ -162,6 +162,12 @@ define_class!(
         }
 
         /// Пункт меню «Выход» — завершаем приложение.
+        /// Nook завершается: картинки значков — на диск.
+        #[unsafe(method(applicationWillTerminate:))]
+        fn application_will_terminate(&self, _notification: &NSNotification) {
+            self.save_icons(true);
+        }
+
         #[unsafe(method(onQuit:))]
         fn on_quit(&self, _sender: *mut AnyObject) {
             NSApplication::sharedApplication(self.mtm()).terminate(None);
@@ -182,6 +188,11 @@ define_class!(
         #[unsafe(method(onMouseMoved))]
         fn on_mouse_moved(&self) {
             self.mouse_moved();
+        }
+
+        #[unsafe(method(onMouseClicked))]
+        fn on_mouse_clicked(&self) {
+            self.mouse_clicked();
         }
 
         #[unsafe(method(onAutoCollapse:))]
