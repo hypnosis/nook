@@ -10,11 +10,18 @@ use objc2_core_graphics::{
     CGEventTapLocation, CGEventType, CGKeyCode, CGMouseButton, CGWarpMouseCursorPosition,
 };
 
-use crate::tuning::CLICK_HOLD;
+use crate::tuning::{CLICK_HOLD, CLICK_SETTLE};
 
-/// Кликает левой кнопкой в `point` (глобальные координаты, верх экрана — 0) и возвращает курсор.
-/// Ложь — кнопка мыши уже нажата: клик помешал бы руке пользователя.
-pub fn click_at(point: CGPoint) -> bool {
+/// Кнопка мыши клика по копии.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    Left,
+    Right,
+}
+
+/// Кликает кнопкой `button` в `point` (глобальные координаты, верх экрана — 0) и возвращает
+/// курсор. Ложь — кнопка мыши уже нажата: клик помешал бы руке пользователя.
+pub fn click_at(point: CGPoint, button: Button) -> bool {
     if objc2_app_kit::NSEvent::pressedMouseButtons() != 0 {
         return false;
     }
@@ -24,8 +31,16 @@ pub fn click_at(point: CGPoint) -> bool {
     let home = CGEvent::location(CGEvent::new(Some(&source)).as_deref());
     let _ = CGAssociateMouseAndMouseCursorPosition(false);
     let _ = CGWarpMouseCursorPosition(point);
-    for kind in [CGEventType::LeftMouseDown, CGEventType::LeftMouseUp] {
-        let event = CGEvent::new_mouse_event(Some(&source), kind, point, CGMouseButton::Left);
+    // Перенос курсора не шлёт движения: без него строка меню может не узнать, где курсор.
+    let moved = CGEvent::new_mouse_event(Some(&source), CGEventType::MouseMoved, point, CGMouseButton::Left);
+    CGEvent::post(CGEventTapLocation::HIDEventTap, moved.as_deref());
+    thread::sleep(CLICK_SETTLE);
+    let (kinds, mouse_button) = match button {
+        Button::Left => ([CGEventType::LeftMouseDown, CGEventType::LeftMouseUp], CGMouseButton::Left),
+        Button::Right => ([CGEventType::RightMouseDown, CGEventType::RightMouseUp], CGMouseButton::Right),
+    };
+    for kind in kinds {
+        let event = CGEvent::new_mouse_event(Some(&source), kind, point, mouse_button);
         CGEvent::set_integer_value_field(event.as_deref(), CGEventField::MouseEventClickState, 1);
         CGEvent::post(CGEventTapLocation::HIDEventTap, event.as_deref());
         thread::sleep(CLICK_HOLD);

@@ -30,11 +30,12 @@ use super::state::{Effect, Event};
 use super::{on_main, on_main_wait, Controller};
 use crate::agent::{self, IconWindow};
 use crate::layout::{self, app_of, Mode, Rows};
+use crate::mouse::Button;
 use crate::panel::Panel;
 use crate::shroud::Shroud;
 use crate::status_bar::ANCHOR_AUTOSAVE;
 use crate::tuning::{
-    BAR_SETTLE, MENU_CLOSED_POLLS, MENU_MAX_OPEN, ESCAPE_CLOSE_TIMEOUT, MENU_POLL, BEHIND_RETRY, OVERFLOW_SETTLE, PANEL_CHECK_DELAY, PRESS_APPEAR_TIMEOUT, REVEAL_TIMEOUT,
+    BAR_SETTLE, MENU_CLOSED_POLLS, MENU_MAX_OPEN, ESCAPE_CLOSE_TIMEOUT, SELF_CLOSE_TIMEOUT, CLICK_RETRY_TIMEOUT, MENU_POLL, BEHIND_RETRY, OVERFLOW_SETTLE, PANEL_CHECK_DELAY, PRESS_APPEAR_TIMEOUT, REVEAL_TIMEOUT,
 };
 use crate::visibility;
 
@@ -131,7 +132,8 @@ impl Controller {
         let sections = self.ivars().sections.borrow();
         let allowed = match self.ivars().kept.borrow().as_ref() {
             Some(kept) => Some(layout::revealed(&sections, &kept.app)),
-            None if collapsed => layout::allowed(true, self.mode(), &sections, &[]),
+            // Свёрнуто — только правее `<`.
+            None if collapsed => Some(sections.visible.clone()),
             None => self.expanded_allowed(),
         };
         drop(sections);
@@ -590,14 +592,14 @@ impl Controller {
     }
 
     /// Клик по копии `id` в панели: нажать настоящую иконку.
-    pub(super) fn clone_clicked(&self, id: u32) {
+    pub(super) fn clone_clicked(&self, id: u32, button: Button) {
         let Some(key) = self.key_of(id) else { return };
         let reveal = self.mode() == Mode::Manual;
         match self.dispatch(Event::CloneClick { reveal }) {
             Effect::StartPress => {}
             Effect::QueueClick => {
                 log::debug!("копия: {key} — идёт сверка, нажму после неё");
-                self.ivars().queued_click.set(Some(id));
+                self.ivars().queued_click.set(Some((id, button)));
                 return;
             }
             _ => {
@@ -610,7 +612,7 @@ impl Controller {
         if !reveal {
             let expected = split_key(&key).and_then(|(app, _)| self.ivars().registry.borrow().count(app));
             thread::spawn(move || {
-                press(&key, expected, &ids, height);
+                press(&key, expected, button, &ids, height);
                 on_main(|controller| controller.press_done(None));
             });
             return;
@@ -622,7 +624,7 @@ impl Controller {
         self.hide_panel();
         let expected = self.ivars().registry.borrow().count(&app);
         let list = layout::revealed(&self.ivars().sections.borrow(), &app);
-        log::debug!("копия: проявляю {app}");
+        log::debug!("копия: проявляю {app}, кнопка {button:?}");
         visibility::hold(list, move |ok| {
             if !ok {
                 on_main(|controller| {
@@ -632,7 +634,7 @@ impl Controller {
                 return;
             }
             thread::spawn(move || {
-                let kept = press_revealed(&key, expected);
+                let kept = press_revealed(&key, expected, button);
                 on_main(move |controller| controller.press_done(kept));
             });
         });
@@ -881,7 +883,7 @@ fn shoot_icons(icons: &[IconWindow], ids: &ShroudIds) -> Vec<Shot> {
 /// Нажимает проявленную у `<` иконку `key` через Accessibility, как только она нарисовалась,
 /// и ждёт, пока закроются её меню. Нажать не вышло или значков у приложения не столько, сколько
 /// в реестре (`expected`), — отдаёт приложение: оно остаётся у `<`, реестр его переснимет.
-fn press_revealed(key: &str, expected: Option<usize>) -> Option<Kept> {
+fn press_revealed(key: &str, expected: Option<usize>, button: Button) -> Option<Kept> {
     let icon = wait_revealed(key);
     let icons = agent::icon_layout();
     let (app, _) = split_key(key)?;
@@ -895,7 +897,7 @@ fn press_revealed(key: &str, expected: Option<usize>) -> Option<Kept> {
         log::warn!("копия: {key} не проявилась");
         return None;
     };
-    if press_and_wait(&icon) {
+    if press_and_wait(&icon, button) {
         return None;
     }
     log::debug!("копия: {key} не нажалась — оставляю у `<`");
@@ -943,7 +945,7 @@ fn still_shots(shots: Vec<Shot>, shown: &[IconWindow]) -> Vec<Shot> {
 /// Нажимает настоящую иконку с ключом `key` и ждёт, пока закроется её окно. Путь авто: иконка
 /// за `»` сначала выходит нажатием `»`. Значков у приложения не столько, сколько в реестре
 /// (`expected`), — не нажимает: номер мог указывать на другой значок.
-fn press(key: &str, expected: Option<usize>, ids: &ShroudIds, height: f64) {
+fn press(key: &str, expected: Option<usize>, button: Button, ids: &ShroudIds, height: f64) {
     let icons = agent::icon_layout();
     let Some(icon) = icons.iter().find(|icon| icon.key == key).cloned() else {
         log::warn!("копия: иконки {key} в строке нет");
@@ -954,13 +956,13 @@ fn press(key: &str, expected: Option<usize>, ids: &ShroudIds, height: f64) {
         return;
     }
     if icon.onscreen {
-        press_and_wait(&icon);
+        press_and_wait(&icon, button);
         return;
     }
     let done = behind_overflow(ids, height, |icons| {
         match icons.iter().find(|icon| icon.key == key).filter(|icon| icon.onscreen) {
             Some(icon) => {
-                press_and_wait(icon);
+                press_and_wait(icon, button);
             }
             None => log::warn!("копия: {key} не вышла из-за `»`"),
         }
@@ -1001,8 +1003,9 @@ fn behind_overflow<T>(ids: &ShroudIds, height: f64, work: impl FnOnce(&[IconWind
 }
 
 /// Нажимает нарисованную иконку и ждёт, пока закроются меню приложения. Сначала через
-/// Accessibility; не открылось — настоящим кликом. Ложь — не открылось ничего.
-fn press_and_wait(icon: &IconWindow) -> bool {
+/// Accessibility; не открылось — настоящим кликом. Правый клик — только настоящий: у
+/// Accessibility нет надёжного правого нажатия. Ложь — не открылось ничего.
+fn press_and_wait(icon: &IconWindow, button: Button) -> bool {
     // Пока иконка проявлялась, пользователь кликнул `<`: нажимать уже нельзя.
     if PRESS_STOP.load(Ordering::SeqCst) {
         log::debug!("копия: {} — клик по `<`, не нажимаю", icon.key);
@@ -1017,27 +1020,34 @@ fn press_and_wait(icon: &IconWindow) -> bool {
     let app = icon.key.rsplit_once('#').map_or(icon.key.as_str(), |(app, _)| app).to_string();
     // Одно нажатие — один способ: известному приложению сразу настоящий клик, остальным —
     // Accessibility с полным ожиданием, чтобы медленное меню не получило второго клика.
-    let by_click = needs_click(&app);
+    let by_click = button == Button::Right || needs_click(&app);
     // Ответ Accessibility ненадёжен: приложение с открытым меню отвечает с опозданием и
     // ошибкой. Открылось ли — решает только ожидание окна, иначе второй клик закроет меню.
-    let pressed = by_click && real_click(icon) || !by_click && {
+    let started = Instant::now();
+    let mut opened = if by_click {
+        click_and_wait(icon, button, index, &before)
+    } else {
         agent::press_app_item(icon.pid, index);
-        true
+        wait_opened(icon.pid, index, &before, PRESS_APPEAR_TIMEOUT)
     };
-    let mut opened = pressed.then(|| wait_opened(icon.pid, index, &before, PRESS_APPEAR_TIMEOUT)).flatten();
     let mut by_click = by_click;
-    if opened.is_none() && !by_click && !PRESS_STOP.load(Ordering::SeqCst) {
+    if opened.is_none() && !by_click {
         // Accessibility не открыло ничего за полное время: приложение ждёт события мыши.
-        opened = real_click(icon).then(|| wait_opened(icon.pid, index, &before, PRESS_APPEAR_TIMEOUT)).flatten();
-        if opened.is_some() {
-            by_click = true;
-            remember_click_app(app);
+        log::debug!("копия: {app} не открылась через Accessibility — дальше настоящим кликом");
+        remember_click_app(app.clone());
+        if !PRESS_STOP.load(Ordering::SeqCst) {
+            opened = click_and_wait(icon, Button::Left, index, &before);
+            by_click = opened.is_some();
         }
     }
     let Some(opened) = opened else {
         log::debug!("копия: {} не открылась (окна до нажатия {:?})", icon.key, before.menus);
         return false;
     };
+    if !by_click && started.elapsed() > PRESS_APPEAR_TIMEOUT {
+        log::debug!("копия: {app} открывается через Accessibility медленно — дальше настоящим кликом");
+        remember_click_app(app);
+    }
     let how = if by_click { "настоящим кликом" } else { "через Accessibility" };
     match opened {
         Opened::Menu => {
@@ -1049,6 +1059,22 @@ fn press_and_wait(icon: &IconWindow) -> bool {
         Opened::Window => log::debug!("копия: {} открыла окно приложения {how}", icon.key),
     }
     true
+}
+
+/// Настоящий клик и ожидание. Ничего не открылось — второй клик: приложение, у которого меню
+/// закрыли кликом мимо, может потратить первый клик на уже закрытое меню.
+fn click_and_wait(icon: &IconWindow, button: Button, index: usize, before: &Before) -> Option<Opened> {
+    if !real_click(icon, button) {
+        return None;
+    }
+    if let Some(opened) = wait_opened(icon.pid, index, before, CLICK_RETRY_TIMEOUT) {
+        return Some(opened);
+    }
+    if PRESS_STOP.load(Ordering::SeqCst) {
+        return None;
+    }
+    log::debug!("копия: {} не открылась от клика — кликаю второй раз", icon.key);
+    real_click(icon, button).then(|| wait_opened(icon.pid, index, before, PRESS_APPEAR_TIMEOUT)).flatten()
 }
 
 /// Открывается ли приложение только настоящим кликом.
@@ -1110,10 +1136,10 @@ fn wait_opened(pid: i32, index: usize, before: &Before, timeout: std::time::Dura
 }
 
 /// Настоящий клик по середине иконки: часть приложений открывается только от события мыши.
-fn real_click(icon: &IconWindow) -> bool {
+fn real_click(icon: &IconWindow, button: Button) -> bool {
     let height = agent::bar_height().unwrap_or(0.0);
     let center = CGPoint::new(icon.x + icon.width / 2.0, height / 2.0);
-    height > 0.0 && crate::mouse::click_at(center)
+    height > 0.0 && crate::mouse::click_at(center, button)
 }
 
 /// Номер иконки приложения из её ключа `app#номер`.
@@ -1133,6 +1159,18 @@ fn menu_open(pid: i32, index: usize, before: &[u32]) -> bool {
 fn close_before_collapse(pid: i32, index: usize, before: &[u32]) {
     if !menu_open(pid, index, before) {
         log::debug!("копия: клик по `<` — окна уже закрыты");
+        return;
+    }
+    // Клик по `<` уже закрывает меню само: Esc в приложение без меню даёт звук ошибки.
+    let limit = Instant::now() + SELF_CLOSE_TIMEOUT;
+    while menu_open(pid, index, before) {
+        if Instant::now() > limit {
+            break;
+        }
+        thread::sleep(MENU_POLL);
+    }
+    if !menu_open(pid, index, before) {
+        log::debug!("копия: клик по `<` — окна закрылись сами");
         return;
     }
     log::debug!("копия: клик по `<` — закрываю окна приложения клавишей Esc");

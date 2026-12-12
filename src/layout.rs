@@ -90,20 +90,6 @@ pub fn sections(icons: &[IconWindow], anchor_x: f64, panel: &[String]) -> Sectio
     Sections { visible, main, panel }
 }
 
-/// Кого разрешить: `None` — строка целиком, без ограничения.
-/// - Свёрнуто — только правее `<`.
-/// - Раскрыто, ручной режим — все запущенные, кроме панели.
-/// - Раскрыто, авто — строка целиком: панель стоит за системной `»`.
-pub fn allowed(collapsed: bool, mode: Mode, sections: &Sections, running: &[String]) -> Option<Vec<String>> {
-    if collapsed {
-        return Some(sections.visible.clone());
-    }
-    if mode == Mode::Auto || sections.panel.is_empty() {
-        return None;
-    }
-    Some(running.iter().filter(|app| !sections.panel.contains(app)).cloned().collect())
-}
-
 /// Список раскрытой строки только растёт: закрывшееся приложение остаётся в нём, чтобы
 /// запуск и выход фоновых приложений не перестраивали строку. Приложения панели из него
 /// уходят всегда.
@@ -232,24 +218,7 @@ mod tests {
     #[test]
     fn collapsed_allows_only_right_of_anchor() {
         let rows = sections(&line(), ANCHOR, &strings(&["panel.a"]));
-        assert_eq!(allowed(true, Mode::Manual, &rows, &[]), Some(strings(&["right.d"])));
-    }
-
-    #[test]
-    fn expanded_hides_only_panel() {
-        // Сценарий 1–2: иконок больше или меньше — панель та же, в строке её не видно.
-        let rows = sections(&line(), ANCHOR, &strings(&["panel.a"]));
-        let running = strings(&["panel.a", "main.b", "main.c", "right.d", "new.e"]);
-        let expected = strings(&["main.b", "main.c", "right.d", "new.e"]);
-        assert_eq!(allowed(false, Mode::Manual, &rows, &running), Some(expected));
-    }
-
-    #[test]
-    fn expanded_without_panel_or_in_auto_lifts_restriction() {
-        let rows = sections(&line(), ANCHOR, &[]);
-        assert_eq!(allowed(false, Mode::Manual, &rows, &strings(&["main.b"])), None);
-        let rows = sections(&line(), ANCHOR, &strings(&["panel.a"]));
-        assert_eq!(allowed(false, Mode::Auto, &rows, &strings(&["main.b"])), None);
+        assert_eq!(rows.visible, strings(&["right.d"]));
     }
 
     #[test]

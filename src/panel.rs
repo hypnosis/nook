@@ -6,11 +6,11 @@
 use std::collections::HashMap;
 
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2::{msg_send, sel, MainThreadMarker, MainThreadOnly};
+use objc2::runtime::{AnyObject, NSObjectProtocol};
+use objc2::{define_class, msg_send, sel, ClassType, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSBackingStoreType, NSButton, NSColor, NSEvent, NSEventMask, NSImage, NSPanel, NSStatusWindowLevel, NSView,
-    NSWindow, NSWindowButton, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSBackingStoreType, NSButton, NSColor, NSControl, NSEvent, NSEventMask, NSImage, NSPanel, NSResponder,
+    NSStatusWindowLevel, NSView, NSWindow, NSWindowButton, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{NSArray, NSNumber, NSPoint, NSRect, NSSize};
 
@@ -20,6 +20,23 @@ const PANEL_HEIGHT: f64 = 32.0;
 const PANEL_GAP: f64 = 4.0;
 const ICON_SPACING: f64 = 4.0;
 const PANEL_PADDING: f64 = 8.0;
+
+define_class!(
+    /// Кнопка копии: правое нажатие зовёт то же действие, что левое, — обычная кнопка его не
+    /// передаёт. Какая кнопка нажата, действие узнаёт из текущего события.
+    #[unsafe(super(NSButton, NSControl, NSView, NSResponder, objc2_foundation::NSObject))]
+    #[thread_kind = MainThreadOnly]
+    struct CloneButton;
+
+    unsafe impl NSObjectProtocol for CloneButton {}
+
+    impl CloneButton {
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, _event: &NSEvent) {
+            unsafe { self.sendAction_to(self.action(), self.target().as_deref()) };
+        }
+    }
+);
 
 pub struct Panel {
     window: Retained<NSPanel>,
@@ -143,7 +160,8 @@ impl Panel {
     }
 
     /// Ставит клоны иконок в ряд и подгоняет ширину, правый край остаётся на месте.
-    /// Клик по клону зовёт `onCloneClick:` у target; tag кнопки — номер окна настоящей иконки.
+    /// Левый и правый клик по клону зовут `onCloneClick:` у target; tag кнопки — номер окна
+    /// настоящей иконки.
     fn render(&self, mtm: MainThreadMarker, target: &AnyObject) {
         let icons = self.visible();
         if self.update_in_place(&icons) {
@@ -153,8 +171,8 @@ impl Panel {
         let mut x = PANEL_PADDING;
         for (id, image) in &icons {
             let size = image.size();
-            let view = unsafe {
-                NSButton::buttonWithImage_target_action(image, Some(target), Some(sel!(onCloneClick:)), mtm)
+            let view: Retained<CloneButton> = unsafe {
+                msg_send![CloneButton::class(), buttonWithImage: &***image, target: target, action: sel!(onCloneClick:)]
             };
             view.setBordered(false);
             // Маска иконки красится цветом текста, как в строке; без этого AppKit берёт серый.

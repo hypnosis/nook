@@ -93,7 +93,7 @@ pub struct ControllerIvars {
     /// Когда в последний раз снимали значки за `»`: нажимать её на каждом чтении нельзя.
     behind_at: Cell<Option<Instant>>,
     /// Копия, кликнутая во время прохода снимков: нажмётся после него.
-    queued_click: Cell<Option<u32>>,
+    queued_click: Cell<Option<(u32, crate::mouse::Button)>>,
     /// Поколение строки: растёт при каждом сворачивании и раскрытии.
     epoch: Cell<u64>,
     /// Фоновое чтение строки уже идёт.
@@ -205,7 +205,10 @@ define_class!(
         /// Клик по копии в панели: нажать настоящую иконку.
         #[unsafe(method(onCloneClick:))]
         fn on_clone_click(&self, sender: &NSButton) {
-            self.clone_clicked(sender.tag() as u32);
+            let event = NSApplication::sharedApplication(self.mtm()).currentEvent();
+            let right = event.is_some_and(|event| event.r#type() == objc2_app_kit::NSEventType::RightMouseDown);
+            let button = if right { crate::mouse::Button::Right } else { crate::mouse::Button::Left };
+            self.clone_clicked(sender.tag() as u32, button);
         }
 
         #[unsafe(method(onTileDropped:))]
