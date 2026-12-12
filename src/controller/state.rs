@@ -11,8 +11,9 @@ pub enum Bar {
     Pressing { reveal: bool, collapse: bool },
     /// Приложение не нажалось и стоит у `<`, пока его не откроют и закроют.
     Kept,
-    /// Проход снимков: ограничение на миг снято.
-    Shooting { collapse: bool },
+    /// Проход снимков: ограничение на миг снято. `click` — во время прохода кликнули копию,
+    /// она нажмётся после него.
+    Shooting { collapse: bool, click: bool },
 }
 
 /// Что случилось.
@@ -48,6 +49,10 @@ pub enum Effect {
     StopPress,
     /// Начать проход снимков.
     StartShoot,
+    /// Запомнить кликнутую копию до конца прохода снимков.
+    QueueClick,
+    /// Нажать копию, кликнутую во время прохода снимков.
+    PressQueued,
     /// Оставить приложение у `<`.
     Keep,
     /// Отложить таймер: строку держит работа.
@@ -66,7 +71,7 @@ pub fn next(bar: Bar, event: Event) -> (Bar, Effect) {
         // Меню оставленного приложения закрыли: оно больше не держится у `<`.
         (Expanded | Kept, KeptClosed) => (Expanded, Effect::Collapse),
         (Expanded | Kept, CloneClick { reveal }) => (Pressing { reveal, collapse: false }, Effect::StartPress),
-        (Expanded, ShootStart) => (Shooting { collapse: false }, Effect::StartShoot),
+        (Expanded, ShootStart) => (Shooting { collapse: false, click: false }, Effect::StartShoot),
         (Expanded | Kept, _) => (bar, Effect::None),
 
         // Пользователь главнее открытого окна: строка сворачивается, окно Nook не трогает.
@@ -81,10 +86,13 @@ pub fn next(bar: Bar, event: Event) -> (Bar, Effect) {
         },
         (Pressing { .. }, _) => (bar, Effect::None),
 
-        // Проход короткий и снимает ограничение: просьба свернуть ждёт его конца.
-        (Shooting { .. }, AnchorClick | ClickOutside) => (Shooting { collapse: true }, Effect::None),
+        // Проход короткий и снимает ограничение: просьба свернуть и клик по копии ждут его конца.
+        (Shooting { click, .. }, AnchorClick | ClickOutside) => (Shooting { collapse: true, click }, Effect::None),
+        (Shooting { collapse, .. }, CloneClick { .. }) => (Shooting { collapse, click: true }, Effect::QueueClick),
         (Shooting { .. }, Timer) => (bar, Effect::RearmTimer),
-        (Shooting { collapse }, ShootDone) => (Expanded, if collapse { Effect::Collapse } else { Effect::None }),
+        (Shooting { collapse: true, .. }, ShootDone) => (Expanded, Effect::Collapse),
+        (Shooting { click: true, .. }, ShootDone) => (Expanded, Effect::PressQueued),
+        (Shooting { .. }, ShootDone) => (Expanded, Effect::None),
         (Shooting { .. }, _) => (bar, Effect::None),
     }
 }
@@ -101,6 +109,7 @@ mod tests {
     use super::{next, Bar, Effect, Event};
 
     const PRESSING: Bar = Bar::Pressing { reveal: true, collapse: false };
+    const SHOOTING: Bar = Bar::Shooting { collapse: false, click: false };
 
     #[test]
     fn anchor_click_stops_press_and_collapses() {
@@ -156,8 +165,22 @@ mod tests {
 
     #[test]
     fn anchor_click_during_shots_collapses_after_them() {
-        let (bar, effect) = next(Bar::Shooting { collapse: false }, Event::AnchorClick);
+        let (bar, effect) = next(SHOOTING, Event::AnchorClick);
         assert_eq!(effect, Effect::None);
+        assert_eq!(next(bar, Event::ShootDone), (Bar::Expanded, Effect::Collapse));
+    }
+
+    #[test]
+    fn clone_click_during_shots_is_pressed_after_them() {
+        let (bar, effect) = next(SHOOTING, Event::CloneClick { reveal: true });
+        assert_eq!(effect, Effect::QueueClick);
+        assert_eq!(next(bar, Event::ShootDone), (Bar::Expanded, Effect::PressQueued));
+    }
+
+    #[test]
+    fn collapse_during_shots_drops_queued_click() {
+        let (bar, _) = next(SHOOTING, Event::CloneClick { reveal: true });
+        let (bar, _) = next(bar, Event::AnchorClick);
         assert_eq!(next(bar, Event::ShootDone), (Bar::Expanded, Effect::Collapse));
     }
 

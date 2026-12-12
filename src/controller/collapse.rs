@@ -85,7 +85,12 @@ impl Controller {
             Effect::Collapse => self.collapse(),
             Effect::StopPress => super::panel::stop_press(),
             Effect::RearmTimer => self.arm_collapse_timer(),
-            Effect::None | Effect::StartPress | Effect::StartShoot | Effect::Keep => {}
+            Effect::PressQueued => {
+                if let Some(id) = self.ivars().queued_click.take() {
+                    self.clone_clicked(id);
+                }
+            }
+            Effect::None | Effect::StartPress | Effect::StartShoot | Effect::QueueClick | Effect::Keep => {}
         }
         effect
     }

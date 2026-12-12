@@ -92,6 +92,8 @@ pub struct ControllerIvars {
     menus_open: RefCell<Vec<String>>,
     /// Когда в последний раз снимали значки за `»`: нажимать её на каждом чтении нельзя.
     behind_at: Cell<Option<Instant>>,
+    /// Копия, кликнутая во время прохода снимков: нажмётся после него.
+    queued_click: Cell<Option<u32>>,
     /// Поколение строки: растёт при каждом сворачивании и раскрытии.
     epoch: Cell<u64>,
     /// Фоновое чтение строки уже идёт.
@@ -316,6 +318,7 @@ impl Controller {
             registry: RefCell::default(),
             menus_open: RefCell::new(Vec::new()),
             behind_at: Cell::new(None),
+            queued_click: Cell::new(None),
             epoch: Cell::new(0),
             reading: Cell::new(false),
             reread: Cell::new(false),

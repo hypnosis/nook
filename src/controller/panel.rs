@@ -217,14 +217,15 @@ impl Controller {
     }
 
     /// Одна сверка на открытие панели: приложения панели на миг показываются под шторкой,
-    /// снимаются, изменившиеся картинки заменяются. Мышь в строке, открыто меню или строка
-    /// занята — сверки нет до следующего открытия.
+    /// снимаются, изменившиеся картинки заменяются. Мышь в строке или над панелью, открыто меню
+    /// или строка занята — сверки нет до следующего открытия.
     fn check_panel_icons(&self, epoch: u64) {
         if !self.is_current(epoch) || self.mode() != Mode::Manual || !restricts() || !crate::permissions::screen_recording_granted() {
             return;
         }
-        if self.ivars().bar.get() != super::state::Bar::Expanded || crate::auto_collapse::mouse_in_menu_bar_strip(self.mtm()) {
-            log::debug!("панель: сверка пропущена — строка занята или мышь в строке");
+        let over_panel = self.ivars().panel.borrow().as_ref().is_some_and(crate::panel::Panel::contains_mouse);
+        if self.ivars().bar.get() != super::state::Bar::Expanded || over_panel || crate::auto_collapse::mouse_in_menu_bar_strip(self.mtm()) {
+            log::debug!("панель: сверка пропущена — строка занята, мышь в строке или над панелью");
             return;
         }
         let running = running_bundles();
@@ -269,13 +270,20 @@ impl Controller {
     }
 
     /// Сверка готова: картинки и число значков — в реестр, строка — по ограничению раскрытой
-    /// строки. Пока сверяли, попросили свернуть — сворачивается.
+    /// строки. Пока сверяли, попросили свернуть — сворачивается, кликнули копию — она нажимается.
     fn check_done(&self, epoch: u64, shots: Vec<Shot>, census: Option<Vec<Census>>) {
         if let Some(census) = census {
             self.take_census(census);
         }
         self.keep_shots(shots);
         self.dispatch(Event::ShootDone);
+        if self.busy() {
+            // Шторка глотает мышь: настоящий клик по проявленной копии попал бы в неё.
+            if let Some(shroud) = self.ivars().shroud.borrow_mut().as_mut() {
+                shroud.hide();
+            }
+            return;
+        }
         if self.collapsed() {
             return;
         }
@@ -585,9 +593,17 @@ impl Controller {
     pub(super) fn clone_clicked(&self, id: u32) {
         let Some(key) = self.key_of(id) else { return };
         let reveal = self.mode() == Mode::Manual;
-        if self.dispatch(Event::CloneClick { reveal }) != Effect::StartPress {
-            log::debug!("копия: {key} — строка занята, клик пропущен");
-            return;
+        match self.dispatch(Event::CloneClick { reveal }) {
+            Effect::StartPress => {}
+            Effect::QueueClick => {
+                log::debug!("копия: {key} — идёт сверка, нажму после неё");
+                self.ivars().queued_click.set(Some(id));
+                return;
+            }
+            _ => {
+                log::debug!("копия: {key} — строка занята, клик пропущен");
+                return;
+            }
         }
         PRESS_STOP.store(false, Ordering::SeqCst);
         let (ids, height) = (self.shroud_ids(), self.bar_height());
