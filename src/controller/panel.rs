@@ -35,7 +35,7 @@ use crate::panel::Panel;
 use crate::shroud::Shroud;
 use crate::status_bar::ANCHOR_AUTOSAVE;
 use crate::tuning::{
-    BAR_SETTLE, MENU_CLOSED_POLLS, MENU_MAX_OPEN, ESCAPE_CLOSE_TIMEOUT, SELF_CLOSE_TIMEOUT, CLICK_RETRY_TIMEOUT, MENU_POLL, BEHIND_RETRY, OVERFLOW_SETTLE, PANEL_CHECK_DELAY, PRESS_APPEAR_TIMEOUT, REVEAL_TIMEOUT,
+    BAR_SETTLE, MENU_CLOSED_POLLS, MENU_MAX_OPEN, ESCAPE_CLOSE_TIMEOUT, SELF_CLOSE_TIMEOUT, MENU_POLL, BEHIND_RETRY, OVERFLOW_SETTLE, PANEL_CHECK_DELAY, PRESS_APPEAR_TIMEOUT, REVEAL_TIMEOUT,
 };
 use crate::visibility;
 
@@ -652,6 +652,12 @@ impl Controller {
         }
     }
 
+    /// Клик по `<`, перехваченный при открытом меню копии: то же, что обычный клик по `<`.
+    pub(crate) fn anchor_tapped(&self) {
+        log::debug!("копия: клик по `<` перехвачен — меню закрыл Esc");
+        self.dispatch(Event::AnchorClick);
+    }
+
     /// У приложения, оставленного у `<`, открыто меню: строку не сворачивать.
     pub(super) fn kept_menu_open(&self) -> bool {
         self.ivars().kept.borrow().as_ref().is_some_and(Kept::menu_open)
@@ -1052,28 +1058,23 @@ fn press_and_wait(icon: &IconWindow, button: Button) -> bool {
     match opened {
         Opened::Menu => {
             let popup = crate::windows::popup_menus_of(icon.pid).iter().any(|id| !before.menus.contains(id));
-            let kind = if popup || agent::app_menu_shown(icon.pid, index) { "меню" } else { "всплывающее окно" };
+            let is_menu = popup || agent::app_menu_shown(icon.pid, index);
+            let kind = if is_menu { "меню" } else { "всплывающее окно" };
             log::debug!("копия: {} открыла {kind} {how}", icon.key);
-            wait_menus_closed(icon.pid, index, &before.menus);
+            // Меню закрывает Esc вместо клика мимо: всплывающее окно может Esc не понимать.
+            let _tap = is_menu.then(crate::controller::anchor_and_bar).flatten().map(|(anchor, bar)| {
+                let own = CGRect::new(CGPoint::new(icon.x, bar.origin.y), CGSize::new(icon.width, bar.size.height));
+                crate::menu_tap::arm(icon.pid, crate::menu_tap::Zones { anchor, own, bar })
+            });
+            wait_menus_closed(icon.pid, index, &before.menus, is_menu);
         }
         Opened::Window => log::debug!("копия: {} открыла окно приложения {how}", icon.key),
     }
     true
 }
 
-/// Настоящий клик и ожидание. Ничего не открылось — второй клик: приложение, у которого меню
-/// закрыли кликом мимо, может потратить первый клик на уже закрытое меню.
+/// Настоящий клик и ожидание, что он откроет.
 fn click_and_wait(icon: &IconWindow, button: Button, index: usize, before: &Before) -> Option<Opened> {
-    if !real_click(icon, button) {
-        return None;
-    }
-    if let Some(opened) = wait_opened(icon.pid, index, before, CLICK_RETRY_TIMEOUT) {
-        return Some(opened);
-    }
-    if PRESS_STOP.load(Ordering::SeqCst) {
-        return None;
-    }
-    log::debug!("копия: {} не открылась от клика — кликаю второй раз", icon.key);
     real_click(icon, button).then(|| wait_opened(icon.pid, index, before, PRESS_APPEAR_TIMEOUT)).flatten()
 }
 
@@ -1156,25 +1157,35 @@ fn menu_open(pid: i32, index: usize, before: &[u32]) -> bool {
 /// Клик по `<` при открытом меню или всплывающем окне копии: закрывает их клавишей Esc и ждёт
 /// закрытия. Значок, спрятанный с открытым меню, приложение может так и не узнать о закрытии и
 /// больше не открывать меню (Electron).
-fn close_before_collapse(pid: i32, index: usize, before: &[u32]) {
+/// Меню `is_menu` закрывается от клика по `<` само: ему Esc только если не закрылось.
+fn close_before_collapse(pid: i32, index: usize, before: &[u32], is_menu: bool) {
+    if crate::menu_tap::fired() {
+        wait_escape_close(pid, index, before);
+        return;
+    }
     if !menu_open(pid, index, before) {
         log::debug!("копия: клик по `<` — окна уже закрыты");
         return;
     }
     // Клик по `<` уже закрывает меню само: Esc в приложение без меню даёт звук ошибки.
     let limit = Instant::now() + SELF_CLOSE_TIMEOUT;
-    while menu_open(pid, index, before) {
+    while is_menu && menu_open(pid, index, before) {
         if Instant::now() > limit {
             break;
         }
         thread::sleep(MENU_POLL);
     }
-    if !menu_open(pid, index, before) {
+    if is_menu && !menu_open(pid, index, before) {
         log::debug!("копия: клик по `<` — окна закрылись сами");
         return;
     }
     log::debug!("копия: клик по `<` — закрываю окна приложения клавишей Esc");
     crate::mouse::escape_to(pid);
+    wait_escape_close(pid, index, before);
+}
+
+/// Ждёт, пока окна приложения закроются от отправленного Esc.
+fn wait_escape_close(pid: i32, index: usize, before: &[u32]) {
     let limit = Instant::now() + ESCAPE_CLOSE_TIMEOUT;
     while menu_open(pid, index, before) {
         if Instant::now() > limit {
@@ -1188,15 +1199,17 @@ fn close_before_collapse(pid: i32, index: usize, before: &[u32]) {
 /// Ждёт, пока закроются меню иконки и все всплывающие окна приложения. Приложения подменяют
 /// окно меню на лету, поэтому следим за всеми, а не за одним номером.
 /// Клик по `<` прекращает ожидание: строка сворачивается, окно приложения Nook не трогает.
-fn wait_menus_closed(pid: i32, index: usize, before: &[u32]) {
+fn wait_menus_closed(pid: i32, index: usize, before: &[u32], is_menu: bool) {
     let limit = Instant::now() + MENU_MAX_OPEN;
     let mut quiet = 0;
     while quiet < MENU_CLOSED_POLLS && Instant::now() < limit {
         if PRESS_STOP.load(Ordering::SeqCst) {
-            close_before_collapse(pid, index, before);
+            close_before_collapse(pid, index, before, is_menu);
             return;
         }
-        quiet = if menu_open(pid, index, before) { 0 } else { quiet + 1 };
+        let open = menu_open(pid, index, before);
+        crate::menu_tap::set_menu_shown(open);
+        quiet = if open { 0 } else { quiet + 1 };
         thread::sleep(MENU_POLL);
     }
     log::debug!("копия: окна приложения закрылись");

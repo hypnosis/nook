@@ -4,6 +4,7 @@
 //! Места своих элементов строки помнит macOS.
 
 mod agent;
+mod menu_tap;
 mod auto_collapse;
 mod bar;
 mod capture;

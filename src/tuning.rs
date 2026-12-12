@@ -57,11 +57,11 @@ pub const ESCAPE_CLOSE_TIMEOUT: Duration = Duration::from_millis(400);
 /// Сколько ждать, пока нажатие копии что-то откроет.
 pub const PRESS_APPEAR_TIMEOUT: Duration = Duration::from_millis(800);
 /// Пауза между нажатием и отпусканием настоящего клика по иконке.
-pub const CLICK_HOLD: Duration = Duration::from_millis(50);
-/// Сколько ждать меню от настоящего клика, прежде чем кликнуть второй раз.
-pub const CLICK_RETRY_TIMEOUT: Duration = Duration::from_millis(500);
+pub const CLICK_HOLD: Duration = Duration::from_millis(15);
 /// Пауза между переносом курсора на иконку и нажатием: строка успевает увидеть курсор.
-pub const CLICK_SETTLE: Duration = Duration::from_millis(30);
+pub const CLICK_SETTLE: Duration = Duration::from_millis(10);
+/// Сколько настоящий клик ждёт, пока пользователь отпустит кнопку мыши.
+pub const CLICK_RELEASE_TIMEOUT: Duration = Duration::from_millis(1000);
 /// Сколько ждать, пока проявленная иконка нарисуется у `<`.
 pub const REVEAL_TIMEOUT: Duration = Duration::from_millis(1500);
 pub const MENU_MAX_OPEN: Duration = Duration::from_secs(120);

@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+- The cursor no longer visibly jumps when Nook clicks an icon for a panel copy.
+
+### Fixed
+- A click on a panel copy opens the app once, without a second click.
+- A right click on a copy works even if the button is held a little longer.
+- Closing a copy's popover with a click on `<` is faster.
+
 ## [0.5.1] - 2026-12-12
 
 ### Fixed

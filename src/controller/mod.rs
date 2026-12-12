@@ -17,6 +17,7 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
 use objc2::MainThreadMarker;
 use objc2::{define_class, msg_send, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{NSApplication, NSApplicationDelegate, NSButton, NSImage, NSScreen, NSStatusItem, NSSwitch};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::NSNotification;
 
 use crate::auto_collapse::MouseMonitor;
@@ -255,6 +256,35 @@ fn with_controller(f: impl FnOnce(&Controller)) {
     if let Some(controller) = delegate.downcast_ref::<Controller>() {
         f(controller);
     }
+}
+
+/// Рамки `<` и строки его экрана в координатах событий (верх главного экрана — 0). Из фонового
+/// потока спрашивает главный и ждёт ответа.
+pub fn anchor_and_bar() -> Option<(CGRect, CGRect)> {
+    let read = |mtm: MainThreadMarker| -> Option<(CGRect, CGRect)> {
+        let delegate = NSApplication::sharedApplication(mtm).delegate()?;
+        let delegate: &AnyObject = delegate.as_ref();
+        let controller = delegate.downcast_ref::<Controller>()?;
+        let window = controller.items()?.anchor.button(mtm)?.window()?;
+        let (frame, screen) = (window.frame(), window.screen()?.frame());
+        let top = objc2_core_graphics::CGDisplayBounds(objc2_core_graphics::CGMainDisplayID()).size.height;
+        let y = top - frame.origin.y - frame.size.height;
+        Some((
+            CGRect::new(CGPoint::new(frame.origin.x, y), CGSize::new(frame.size.width, frame.size.height)),
+            CGRect::new(CGPoint::new(screen.origin.x, y), CGSize::new(screen.size.width, frame.size.height)),
+        ))
+    };
+    if let Some(mtm) = MainThreadMarker::new() {
+        return read(mtm);
+    }
+    let found = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let slot = std::sync::Arc::clone(&found);
+    DispatchQueue::main().exec_sync(move || {
+        let mtm = MainThreadMarker::new().expect("main queue");
+        *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = read(mtm);
+    });
+    let rect = *found.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    rect
 }
 
 /// Свои элементы строки: имя (autosave), левый край и ширина окна кнопки. Из фонового потока

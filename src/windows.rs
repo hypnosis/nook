@@ -35,6 +35,25 @@ pub fn app_windows_of(pid: i32) -> Vec<u32> {
     windows_of(pid, |layer| layer == 0)
 }
 
+/// Лежит ли точка `(x, y)` (верх главного экрана — 0) в видимом окне меню процесса `pid`.
+pub fn menu_window_contains(pid: i32, x: f64, y: f64) -> bool {
+    let Some(list) = window_list(CGWindowListOption::OptionOnScreenOnly, kCGNullWindowID) else {
+        return false;
+    };
+    list.iter()
+        .filter(|info| number(info, ns_string!("kCGWindowOwnerPID")).is_some_and(|owner| owner.intValue() == pid))
+        .filter(|info| number(info, ns_string!("kCGWindowLayer")).is_some_and(|layer| layer.intValue() > 0))
+        .filter(|info| number(info, ns_string!("kCGWindowAlpha")).is_some_and(|alpha| alpha.doubleValue() > 0.0))
+        .filter_map(|info| info.objectForKey(ns_string!("kCGWindowBounds"))?.downcast::<NSDictionary>().ok())
+        // SAFETY: kCGWindowBounds — словарь со строковыми ключами X, Y, Width, Height.
+        .map(|bounds| unsafe { Retained::cast_unchecked::<NSDictionary<NSString, AnyObject>>(bounds) })
+        .any(|bounds| {
+            let value = |key: &NSString| number(&bounds, key).map_or(0.0, |n| n.doubleValue());
+            let (left, top) = (value(ns_string!("X")), value(ns_string!("Y")));
+            x >= left && x < left + value(ns_string!("Width")) && y >= top && y < top + value(ns_string!("Height"))
+        })
+}
+
 fn windows_of(pid: i32, layer_fits: impl Fn(i32) -> bool) -> Vec<u32> {
     let Some(list) = window_list(CGWindowListOption::OptionOnScreenOnly, kCGNullWindowID) else {
         return Vec::new();
