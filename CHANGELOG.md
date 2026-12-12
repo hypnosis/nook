@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.5.1] - 2026-12-12
+
+### Fixed
+- A right click on a panel copy opens the icon's right-click menu.
+- Clicks on panel copies open the app reliably; Ollama no longer opens only every other time.
+- Closing a copy's menu with a click on `<` no longer plays the error sound.
+
 ## [0.5.0] - 2026-12-12
 
 ### Added
