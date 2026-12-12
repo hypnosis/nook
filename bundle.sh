@@ -8,6 +8,8 @@ SLUG="nook"
 APP_DIR="${APP_NAME}.app"
 BINARY_NAME="${SLUG}"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+# Release number, as in Telegram: how many commits the history has.
+BUILD="$(git rev-list --count HEAD)"
 
 echo "==> Building ${APP_NAME}..."
 cargo build --release
@@ -37,7 +39,7 @@ cat > "${APP_DIR}/Contents/Info.plist" << PLIST
     <key>CFBundleExecutable</key>
     <string>nook</string>
     <key>CFBundleVersion</key>
-    <string>${VERSION}</string>
+    <string>${BUILD}</string>
     <key>CFBundleShortVersionString</key>
     <string>${VERSION}</string>
     <key>CFBundlePackageType</key>

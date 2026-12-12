@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-12
+
+### Added
+- macOS 27 support. Nook hides icons by telling macOS which apps may show in the menu bar, instead of moving them.
+- The panel under the menu bar shows copies of hidden icons; clicking a copy opens the real one.
+- Nook remembers every menu bar icon, including apps that restart, and keeps their pictures on disk, so the panel is ready right after launch.
+- Settings show the release number next to the version, for example 0.5.0 (118).
+
+### Changed
+- In the editor, the main row keeps the menu bar order; a gray note explains how to reorder icons with ⌘-drag. The row you drop into is highlighted.
+- A click outside Nook collapses the menu bar, in addition to the timer.
+
+### Fixed
+- A click on a panel copy right after expanding the menu bar no longer gets lost.
+- Docker and Google Drive no longer disappear from the menu bar and the panel.
+
 ## [0.4.11] - 2026-10-26
 
 ### Fixed

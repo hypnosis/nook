@@ -15,7 +15,7 @@ use objc2_app_kit::{
     NSWindowStyleMask,
 };
 use objc2_foundation::{
-    NSArray, NSIndexSet, NSInteger, NSNotification, NSSize, NSString, NSUserDefaults,
+    NSArray, NSBundle, NSIndexSet, NSInteger, NSNotification, NSSize, NSString, NSUserDefaults,
 };
 
 use crate::editor::EditorView;
@@ -183,9 +183,10 @@ impl Settings {
         let version = label(
             mtm,
             &format!(
-                "{} {}",
+                "{} {}{}",
                 strings::settings_version(lang),
-                env!("CARGO_PKG_VERSION")
+                env!("CARGO_PKG_VERSION"),
+                build_number().map_or(String::new(), |build| format!(" ({build})"))
             ),
         );
         version.setFont(Some(&ui_style::footer_font()));
@@ -507,3 +508,9 @@ fn set_switch(switch: &NSSwitch, on: bool) {
     });
 }
 
+/// Номер выпуска из собранного приложения: число коммитов на момент сборки.
+fn build_number() -> Option<String> {
+    let value = NSBundle::mainBundle().objectForInfoDictionaryKey(&NSString::from_str("CFBundleVersion"))?;
+    let value = value.downcast::<NSString>().ok()?;
+    Some(value.to_string())
+}
