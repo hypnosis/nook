@@ -27,7 +27,6 @@ const SHOW_PANEL_KEY: &str = "showPanel";
 const AUTOMATIC_LAYOUT_KEY: &str = "automaticLayout";
 const DEBUG_LOG_KEY: &str = "debugLog";
 const PANEL_APPS_KEY: &str = "panelApps";
-const CLICK_APPS_KEY: &str = "clickApps";
 const LAYOUT_PANE: usize = 1;
 
 // HARDCODE: размеры окна настроек; вынести в конфиг позже.
@@ -55,15 +54,6 @@ pub fn panel_apps() -> Vec<String> {
 
 pub fn set_panel_apps(apps: &[String]) {
     set_string_list(PANEL_APPS_KEY, apps);
-}
-
-/// Приложения, которые открываются только настоящим кликом: Accessibility их не открывает.
-pub fn click_apps() -> Vec<String> {
-    string_list(CLICK_APPS_KEY)
-}
-
-pub fn set_click_apps(apps: &[String]) {
-    set_string_list(CLICK_APPS_KEY, apps);
 }
 
 fn string_list(key: &str) -> Vec<String> {

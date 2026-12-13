@@ -87,8 +87,8 @@ impl Controller {
             Effect::Collapse => self.collapse(),
             Effect::RearmTimer => self.arm_collapse_timer(),
             Effect::PressQueued(click) => self.clone_clicked(click.id, click.button),
+            Effect::Focus(click) => self.focus_left_open(click),
             Effect::Reveal
-            | Effect::PressAx
             | Effect::Click { .. }
             | Effect::Watch
             | Effect::Close { .. }

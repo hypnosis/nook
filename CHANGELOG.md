@@ -8,10 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Changed
+- A click on a panel copy always presses the real icon with one mouse click, for both buttons.
+- If the app keeps its window open, the next click on its copy brings that window to the front instead of closing it.
 - The cursor no longer visibly jumps when Nook clicks an icon for a panel copy.
-- Clicking another menu bar icon while a copy's menu is open opens that icon's menu and keeps the menu bar expanded.
 
 ### Fixed
+- Clicks on panel copies are no longer lost: Nook waits until the icon can take the click.
+- A window opened from a copy, like Google Drive's, stays open instead of being closed by mistake.
 - A click on a panel copy opens the app once, without a second click.
 - A right click on a copy works even if the button is held a little longer.
 - Closing a copy's popover with a click on `<` is faster.

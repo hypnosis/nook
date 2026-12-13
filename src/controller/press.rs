@@ -2,23 +2,22 @@
 //! только выполняют одно действие в фоне и сообщают результат событием с номером нажатия.
 //! Свой этап шаг узнаёт из снимка машины: снимок пишет только `dispatch` на главном потоке.
 
-use std::collections::HashSet;
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use objc2::DefinedClass;
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_foundation::CGPoint;
 
 use super::panel::{close_overflow, count_matches, open_overflow, split_key, Kept, ShroudIds};
-use super::state::{After, Attempt, Bar, Effect, Event, Opened, Phase, Press, Reveal};
+use super::state::{After, Bar, Effect, Event, Opened, Phase, Press, Reveal};
 use super::{on_main, Controller};
 use crate::agent::{self, IconWindow};
 use crate::layout::{self, app_of};
 use crate::mouse::Button;
 use crate::tuning::{
-    ESCAPE_CLOSE_TIMEOUT, MENU_CLOSED_POLLS, MENU_MAX_OPEN, MENU_POLL, PRESS_APPEAR_TIMEOUT, REVEAL_TIMEOUT,
-    SELF_CLOSE_TIMEOUT,
+    ESCAPE_CLOSE_TIMEOUT, MENU_CLOSED_POLLS, MENU_MAX_OPEN, MENU_POLL, PRESS_APPEAR_TIMEOUT, REVEAL_POLL,
+    REVEAL_TIMEOUT, SELECTION_GRACE, SELF_CLOSE_TIMEOUT,
 };
 use crate::visibility;
 
@@ -32,16 +31,11 @@ pub(super) struct Work {
     icon: Option<IconWindow>,
     /// Что было у приложения до нажатия.
     before: Option<Before>,
-    /// Где клик мимо открытого меню значит своё.
-    zones: Option<crate::menu_tap::Zones>,
-    /// Клик по другому значку строки, пойманный при открытом меню: повторится, когда меню
-    /// закроется.
-    replay: Option<(CGPoint, Button)>,
 }
 
 impl Work {
     pub(super) fn new(id: u64, key: String, expected: Option<usize>) -> Self {
-        Self { id, key, expected, icon: None, before: None, zones: None, replay: None }
+        Self { id, key, expected, icon: None, before: None }
     }
 }
 
@@ -54,8 +48,6 @@ struct Now {
 }
 
 static NOW: Mutex<Option<Now>> = Mutex::new(None);
-/// Приложения, которые открываются только настоящим кликом; хранятся в настройках.
-static NEEDS_CLICK: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
 fn now() -> Option<Now> {
     *NOW.lock().unwrap_or_else(PoisonError::into_inner)
@@ -78,18 +70,27 @@ fn report(event: Event) {
     });
 }
 
-/// Итог ожидания окна: открывшееся запоминается за кнопкой `button`, потом решает машина.
-fn report_opened(id: u64, button: Button, event: Event) {
+/// Итог ожидания окна: наблюдатель узнаёт, что открылось и чьи окна, потом решает машина.
+fn report_opened(id: u64, button: Button, opened: Option<(Opened, Vec<u32>)>, event: Event) {
     on_main(move |controller| {
-        if let Event::Opened { opened, .. } = event {
-            controller.learn(id, button, opened);
-        }
+        controller.observe(id, |apps, key, pid| match opened {
+            Some((opened, windows)) => apps.opened(key, button, opened, pid, windows),
+            None => apps.missed(key, button),
+        });
         controller.dispatch(event);
     });
 }
 
+/// Закрытие кончилось: наблюдатель узнаёт, осталось ли открытое, потом решает машина.
+fn report_closed(id: u64, closed: bool) {
+    on_main(move |controller| {
+        controller.observe(id, |apps, key, _| apps.closed(key, !closed));
+        controller.dispatch(Event::Closed { press: id });
+    });
+}
+
 impl Controller {
-    /// Пишет снимок машины для фоновых шагов и перехвата. Зовёт только `dispatch`.
+    /// Пишет снимок машины для фоновых шагов. Зовёт только `dispatch`.
     pub(super) fn publish_press(&self, bar: Bar) {
         let press = match bar {
             Bar::Pressing(press) => Some(press),
@@ -97,29 +98,16 @@ impl Controller {
         };
         *NOW.lock().unwrap_or_else(PoisonError::into_inner) =
             press.map(|press| Now { id: press.id, phase: press.phase, collapse: press.collapse });
-        let view = press.filter(|press| press.phase == (Phase::Open { menu: true, shown: true })).and_then(|press| {
-            let work = self.ivars().press.borrow();
-            let work = work.as_ref().filter(|work| work.id == press.id)?;
-            Some(crate::menu_tap::View { press: press.id, pid: work.icon.as_ref()?.pid, zones: work.zones? })
-        });
-        crate::menu_tap::set_view(view);
     }
 
-    /// Перехват поймал клик мимо открытого меню нажатия `press` и отправил Esc. `replay` —
-    /// клик по другому значку строки: он повторится, когда меню закроется.
-    pub(crate) fn menu_tapped(&self, press: u64, anchor: bool, replay: Option<(CGPoint, Button)>) {
-        if let Some(work) = self.ivars().press.borrow_mut().as_mut().filter(|work| work.id == press) {
-            work.replay = replay;
-        }
-        self.dispatch(Event::MenuTapped { press, anchor, elsewhere: replay.is_some() });
-    }
-
-    /// Запоминает, что открыла кнопка у значка нажатия `press`.
-    fn learn(&self, press: u64, button: Button, opened: Opened) {
+    /// Отдаёт наблюдателю значок нажатия `press`: ключ и процесс.
+    fn observe(&self, press: u64, note: impl FnOnce(&mut super::app::Apps, &str, i32)) {
         let work = self.ivars().press.borrow();
-        if let Some(work) = work.as_ref().filter(|work| work.id == press) {
-            self.ivars().apps.borrow_mut().learn(&work.key, button, opened);
-        }
+        let Some((key, pid)) = work.as_ref().filter(|work| work.id == press).and_then(|work| Some((&work.key, work.icon.as_ref()?.pid)))
+        else {
+            return;
+        };
+        note(&mut self.ivars().apps.borrow_mut(), key, pid);
     }
 
     /// Исполняет шаг нажатия, выбранный машиной.
@@ -142,53 +130,20 @@ impl Controller {
         }
         let icon = self.ivars().press.borrow().as_ref().filter(|work| work.id == id).and_then(|work| work.icon.clone());
         let Some(icon) = icon else { return };
-        let app = split_key(&icon.key).map_or(icon.key.clone(), |(app, _)| app.to_string());
         let before = self.before(&icon);
         match effect {
-            Effect::PressAx => {
+            Effect::Click { button } => {
                 thread::spawn(move || {
-                    agent::press_app_item(icon.pid, index_of(&icon.key));
-                    let opened = opened_event(id, &icon, &before, wait_opened(&icon, &before), "через Accessibility");
-                    report_opened(id, Button::Left, opened);
-                });
-            }
-            Effect::Click { button, attempt } => {
-                match attempt {
-                    Attempt::First => {}
-                    Attempt::Fallback => {
-                        log::debug!("копия: {app} не открылась через Accessibility — дальше настоящим кликом");
-                        remember_click_app(app);
-                    }
-                    Attempt::Retry => log::debug!(
-                        "копия: {app} не открылась, а эта кнопка открывала {:?} — приложение было в другом состоянии, кликаю ещё раз",
-                        press.expect
-                    ),
-                }
-                thread::spawn(move || {
-                    let opened = click_and_wait(&icon, button, &before);
-                    report_opened(id, button, opened_event(id, &icon, &before, opened, "настоящим кликом"));
+                    let opened = click_and_wait(id, &icon, button, &before);
+                    let event = opened_event(id, &icon, &before, opened.as_ref().map(|(opened, _)| *opened));
+                    report_opened(id, button, opened, event);
                 });
             }
             Effect::Watch => {
-                if let Some(work) = self.ivars().press.borrow_mut().as_mut() {
-                    work.zones = zones(&icon);
-                }
                 thread::spawn(move || watch_closed(id, &icon, &before));
             }
-            Effect::Close { escaped } => {
-                let replay = self.ivars().press.borrow_mut().as_mut().and_then(|work| work.replay.take());
-                thread::spawn(move || {
-                    let closed = close_opened(&icon, &before, escaped);
-                    if let Some((point, button)) = replay {
-                        if closed {
-                            log::debug!("копия: клик по строке при открытом меню — повторяю его после закрытия");
-                            crate::mouse::click_at(point, button);
-                        } else {
-                            log::warn!("копия: меню не закрылось от Esc — клик по строке не повторяю");
-                        }
-                    }
-                    report(Event::Closed { press: id });
-                });
+            Effect::Close { menu } => {
+                thread::spawn(move || report_closed(id, close_opened(&icon, &before, menu)));
             }
             Effect::Unreveal => {
                 thread::spawn(move || {
@@ -200,8 +155,7 @@ impl Controller {
         }
     }
 
-    /// Что было у приложения до нажатия: снимается один раз, запасной и повторный клик
-    /// сравнивают с тем же.
+    /// Что было у приложения до нажатия: снимается один раз, закрытие сравнивает с тем же.
     fn before(&self, icon: &IconWindow) -> Before {
         let take = || Before::of(icon.pid, index_of(&icon.key));
         let mut work = self.ivars().press.borrow_mut();
@@ -271,13 +225,6 @@ impl Controller {
     }
 }
 
-/// Рамки `<`, своего значка и строки для перехвата кликов мимо меню.
-fn zones(icon: &IconWindow) -> Option<crate::menu_tap::Zones> {
-    let (anchor, bar) = super::anchor_and_bar()?;
-    let own = CGRect::new(CGPoint::new(icon.x, bar.origin.y), CGSize::new(icon.width, bar.size.height));
-    Some(crate::menu_tap::Zones { anchor, own, bar })
-}
-
 /// Проявление у `<`: ждёт иконку и сверяет число значков приложения с реестром.
 fn reveal_at_anchor(id: u64, key: &str, expected: Option<usize>) -> (Reveal, Option<IconWindow>) {
     let icon = wait_revealed(id, key);
@@ -341,61 +288,49 @@ fn wait_revealed(id: u64, key: &str) -> Option<IconWindow> {
             }
         }
         previous = icon;
-        thread::sleep(MENU_POLL);
+        thread::sleep(REVEAL_POLL);
     }
     None
 }
 
 /// Событие по итогу ожидания: что открылось — меню, всплывающее окно или окно приложения.
-fn opened_event(id: u64, icon: &IconWindow, before: &Before, opened: Option<Opened>, how: &str) -> Event {
-    let Some(opened) = opened else {
-        log::debug!("копия: {} не открылась ({})", icon.key, seen(icon, before));
-        return Event::NotOpened { press: id };
-    };
-    let opened = match opened {
-        Opened::Window => {
-            log::debug!("копия: {} открыла окно приложения {how}", icon.key);
-            Opened::Window
+fn opened_event(id: u64, icon: &IconWindow, before: &Before, opened: Option<Opened>) -> Event {
+    match opened {
+        Some(opened) => {
+            log::debug!("копия: {} открыла {opened:?} ({})", icon.key, seen(icon, before));
+            Event::Opened { press: id, opened }
         }
-        _ => {
-            let index = index_of(&icon.key);
-            let popup = crate::windows::popup_menus_of(icon.pid).iter().any(|id| !before.menus.contains(id));
-            let menu = popup || agent::app_menu_shown(icon.pid, index);
-            let what = if menu { "меню" } else { "всплывающее окно" };
-            log::debug!("копия: {} открыла {what} {how} ({})", icon.key, seen(icon, before));
-            if menu { Opened::Menu } else { Opened::Popover }
+        None => {
+            log::debug!("копия: {} не открылась ({})", icon.key, seen(icon, before));
+            Event::NotOpened { press: id }
         }
-    };
-    Event::Opened { press: id, opened }
-}
-
-/// Настоящий клик и ожидание, что он откроет.
-fn click_and_wait(icon: &IconWindow, button: Button, before: &Before) -> Option<Opened> {
-    real_click(icon, button).then(|| wait_opened(icon, before)).flatten()
-}
-
-/// Настоящий клик по середине иконки: часть приложений открывается только от события мыши.
-fn real_click(icon: &IconWindow, button: Button) -> bool {
-    let height = agent::bar_height().unwrap_or(0.0);
-    let center = CGPoint::new(icon.x + icon.width / 2.0, height / 2.0);
-    height > 0.0 && crate::mouse::click_at(center, button)
-}
-
-/// Открывается ли приложение только настоящим кликом.
-pub(super) fn needs_click(app: &str) -> bool {
-    let mut apps = NEEDS_CLICK.lock().unwrap_or_else(PoisonError::into_inner);
-    apps.get_or_insert_with(|| crate::settings::click_apps().into_iter().collect()).contains(app)
-}
-
-/// Запоминает навсегда, что приложение открывается только настоящим кликом.
-fn remember_click_app(app: String) {
-    let mut apps = NEEDS_CLICK.lock().unwrap_or_else(PoisonError::into_inner);
-    let apps = apps.get_or_insert_with(|| crate::settings::click_apps().into_iter().collect());
-    if apps.insert(app) {
-        let mut list: Vec<String> = apps.iter().cloned().collect();
-        list.sort();
-        crate::settings::set_click_apps(&list);
     }
+}
+
+/// Настоящий клик по середине иконки и ожидание, что он откроет. Клик уходит, только когда
+/// значок готов его принять; не готов за срок — клика нет.
+fn click_and_wait(id: u64, icon: &IconWindow, button: Button, before: &Before) -> Option<(Opened, Vec<u32>)> {
+    let height = agent::bar_height().filter(|height| *height > 0.0)?;
+    let center = CGPoint::new(icon.x + icon.width / 2.0, height / 2.0);
+    if !wait_clickable(id, icon, center) {
+        return None;
+    }
+    crate::mouse::click_at(center, button).then(|| wait_opened(id, icon, before)).flatten()
+}
+
+/// Ждёт, пока система отдаст под точкой клика значок приложения иконки: нарисованный значок
+/// первое время пуст для кликов. Ложь — не дождались или нажатие уже не нужно.
+fn wait_clickable(id: u64, icon: &IconWindow, point: CGPoint) -> bool {
+    let start = Instant::now();
+    while wanted(id) && start.elapsed() < REVEAL_TIMEOUT {
+        if agent::owner_at(point) == Some(icon.pid) {
+            log::debug!("копия: {} готова к клику через {} мс", icon.key, start.elapsed().as_millis());
+            return true;
+        }
+        thread::sleep(REVEAL_POLL);
+    }
+    log::warn!("копия: {} не готова к клику за {} мс — не кликаю", icon.key, start.elapsed().as_millis());
+    false
 }
 
 /// Что было у приложения до нажатия: меню и всплывающие окна, обычные окна, выделение значка.
@@ -405,8 +340,7 @@ pub(super) struct Before {
     windows: Vec<u32>,
     /// Приложение на переднем плане.
     front: i32,
-    /// Значок уже был выделен: такое выделение ничего не говорит, у части приложений (Google
-    /// Drive) оно не снимается, когда окно закрыто.
+    /// Значок уже был выделен: такое выделение не новость.
     selected: bool,
 }
 
@@ -426,7 +360,15 @@ impl Before {
 fn seen(icon: &IconWindow, before: &Before) -> String {
     let state = agent::app_item_state(icon.pid, index_of(&icon.key));
     let windows: Vec<u32> = crate::windows::menu_windows_of(icon.pid).into_iter().filter(|id| !before.menus.contains(id)).collect();
-    format!("новые окна {windows:?}, меню {}, выделен {}→{}", state.menu, before.selected, state.selected)
+    let windows_now: Vec<u32> = crate::windows::app_windows_of(icon.pid).into_iter().filter(|id| !before.windows.contains(id)).collect();
+    format!(
+        "новые окна над обычными {windows:?}, обычные {windows_now:?}, меню {}, выделен {}→{}, впереди {}→{}",
+        state.menu,
+        before.selected,
+        state.selected,
+        before.front,
+        front_pid()
+    )
 }
 
 /// Процесс приложения на переднем плане.
@@ -434,22 +376,37 @@ fn front_pid() -> i32 {
     objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication().map_or(0, |app| app.processIdentifier())
 }
 
-/// Ждёт, пока нажатие что-то откроет: меню или окно у иконки, окно приложения или другое
-/// приложение на переднем плане.
-fn wait_opened(icon: &IconWindow, before: &Before) -> Option<Opened> {
+/// Ждёт, пока нажатие что-то откроет, и отдаёт вид и окна открытого. Вид решает уровень окна:
+/// обычное окно — окно приложения, окно меню или AXMenu с размером — меню, другое окно над
+/// обычными — всплывающее. Выделение значка одно ничего не решает: окно может прийти следующим
+/// чтением. Другое приложение на переднем плане — окно, пока свернуть не просили: иначе его
+/// вывел клик пользователя.
+fn wait_opened(id: u64, icon: &IconWindow, before: &Before) -> Option<(Opened, Vec<u32>)> {
     let (pid, index) = (icon.pid, index_of(&icon.key));
+    let fresh = |ids: Vec<u32>, known: &[u32]| -> Vec<u32> { ids.into_iter().filter(|id| !known.contains(id)).collect() };
     let limit = Instant::now() + PRESS_APPEAR_TIMEOUT;
+    let mut selected_at = None;
     loop {
-        if menu_open(pid, index, before) {
-            return Some(Opened::Menu);
+        let windows = fresh(crate::windows::app_windows_of(pid), &before.windows);
+        if !windows.is_empty() {
+            return Some((Opened::Window, windows));
         }
-        if crate::windows::app_windows_of(pid).iter().any(|id| !before.windows.contains(id)) {
-            return Some(Opened::Window);
+        let menus = fresh(crate::windows::menu_windows_of(pid), &before.menus);
+        let popup = crate::windows::popup_menus_of(pid).iter().any(|id| !before.menus.contains(id));
+        let state = agent::app_item_state(pid, index);
+        if state.menu || popup {
+            return Some((Opened::Menu, menus));
+        }
+        if !menus.is_empty() {
+            return Some((Opened::Popover, menus));
+        }
+        if state.selected && !before.selected && selected_at.get_or_insert_with(Instant::now).elapsed() >= SELECTION_GRACE {
+            return Some((Opened::Popover, Vec::new()));
         }
         // Значок помощника открыл основное приложение: на передний план вышел другой процесс.
         let front = front_pid();
-        if front != before.front && front != pid && front != std::process::id() as i32 {
-            return Some(Opened::Window);
+        if wanted(id) && front != before.front && front != pid && front != std::process::id() as i32 {
+            return Some((Opened::Window, Vec::new()));
         }
         if Instant::now() > limit {
             return None;
@@ -472,41 +429,31 @@ pub(super) fn menu_open(pid: i32, index: usize, before: &Before) -> bool {
         || crate::windows::menu_windows_of(pid).iter().any(|id| !before.menus.contains(id))
 }
 
-/// Ждёт, пока закроются меню иконки и все всплывающие окна приложения, и сообщает, видно ли
-/// меню сейчас. Приложения подменяют окно меню на лету, поэтому следим за всеми, а не за одним
-/// номером. Машина ушла с этапа ожидания — шаг молча кончается.
+/// Ждёт, пока закроются меню иконки и все всплывающие окна приложения. Приложения подменяют
+/// окно меню на лету, поэтому следим за всеми, а не за одним номером. Машина ушла с этапа
+/// ожидания — шаг молча кончается.
 fn watch_closed(id: u64, icon: &IconWindow, before: &Before) {
     let (pid, index) = (icon.pid, index_of(&icon.key));
     let limit = Instant::now() + MENU_MAX_OPEN;
-    let (mut quiet, mut shown) = (0, true);
+    let mut quiet = 0;
     while quiet < MENU_CLOSED_POLLS && Instant::now() < limit {
         if !open(id) {
             return;
         }
-        let now_open = menu_open(pid, index, before);
-        if now_open != shown {
-            shown = now_open;
-            report(Event::MenuSeen { press: id, shown });
-        }
-        quiet = if now_open { 0 } else { quiet + 1 };
+        quiet = if menu_open(pid, index, before) { 0 } else { quiet + 1 };
         thread::sleep(MENU_POLL);
     }
     log::debug!("копия: окна приложения закрылись");
-    report(Event::Closed { press: id });
+    report_closed(id, true);
 }
 
-/// Закрывает то, что открыло нажатие, — по клику по `<`, мимо или перехвату. Клик мимо
-/// меню и всплывающие окна закрывает сам: Esc — только если за срок не закрылось, иначе Esc
-/// в приложение без окна даёт звук ошибки. Значок, спрятанный с открытым окном, приложение
-/// может так и не закрыть у себя (Electron). `escaped` — Esc уже отправил перехват.
-/// Ложь — окна не закрылись.
-fn close_opened(icon: &IconWindow, before: &Before, escaped: bool) -> bool {
+/// Закрывает то, что открыло нажатие, — по клику по `<` или мимо. Меню (`menu`) клик закрывает
+/// сам: Esc — только если за срок не закрылось, иначе Esc в приложение без окна даёт звук ошибки.
+/// Всплывающее окно от клика мимо не закрывается: ему Esc сразу. Ложь — окна не закрылись.
+fn close_opened(icon: &IconWindow, before: &Before, menu: bool) -> bool {
     let (pid, index) = (icon.pid, index_of(&icon.key));
-    if escaped {
-        return wait_closed(pid, index, before, ESCAPE_CLOSE_TIMEOUT);
-    }
-    if wait_closed(pid, index, before, SELF_CLOSE_TIMEOUT) {
-        log::debug!("копия: окна приложения закрылись сами");
+    if menu && wait_closed(pid, index, before, SELF_CLOSE_TIMEOUT) {
+        log::debug!("копия: меню закрылось само");
         return true;
     }
     log::debug!("копия: закрываю окна приложения клавишей Esc");

@@ -92,10 +92,28 @@ pub fn press_overflow() -> bool {
     unsafe { item.perform_action(&CFString::from_static_str("AXPress")) }.0 == 0
 }
 
-/// Нажимает через Accessibility иконку номер `index` (слева направо) приложения `pid`.
-/// Ложь — у приложения нет такой иконки или оно нажатие не приняло.
-pub fn press_app_item(pid: i32, index: usize) -> bool {
-    app_item(pid, index).is_some_and(|item| unsafe { item.perform_action(&CFString::from_static_str("AXPress")) }.0 == 0)
+/// Выводит приложение `pid` вперёд вместе с его главным окном. Ложь — приложение не приняло.
+pub fn focus_app(pid: i32) -> bool {
+    let app = unsafe { AXUIElement::new_application(pid) };
+    unsafe { app.set_messaging_timeout(AX_TIMEOUT) };
+    let front = unsafe { app.set_attribute_value(&CFString::from_static_str("AXFrontmost"), CFBoolean::new(true)) };
+    if let Some(window) = attribute(&app, "AXMainWindow").and_then(|window| window.downcast::<AXUIElement>().ok()) {
+        unsafe { window.perform_action(&CFString::from_static_str("AXRaise")) };
+    }
+    front.0 == 0
+}
+
+/// Процесс, чей элемент система отдаёт под точкой `point`. `None` — под точкой пусто: значок
+/// уже нарисован, но клик в него ещё не дойдёт.
+pub fn owner_at(point: CGPoint) -> Option<i32> {
+    let system = unsafe { AXUIElement::new_system_wide() };
+    unsafe { system.set_messaging_timeout(AX_TIMEOUT) };
+    let mut found: *const AXUIElement = std::ptr::null();
+    let hit = unsafe { system.copy_element_at_position(point.x as f32, point.y as f32, NonNull::from(&mut found)) };
+    // SAFETY: AXUIElementCopyElementAtPosition отдаёт элемент с +1, его забирает CFRetained.
+    let element = NonNull::new(found as *mut AXUIElement).map(|element| unsafe { CFRetained::from_raw(element) })?;
+    let mut owner: i32 = 0;
+    (hit.0 == 0 && unsafe { element.pid(NonNull::from(&mut owner)) }.0 == 0).then_some(owner)
 }
 
 /// Открыто ли меню иконки номер `index` приложения `pid`: иконка выбрана или её AXMenu имеет
@@ -120,11 +138,6 @@ pub fn app_item_state(pid: i32, index: usize) -> ItemState {
         .and_then(|value| value.downcast::<CFBoolean>().ok())
         .is_some_and(|value| value.as_bool());
     ItemState { selected, menu: menu_shown(&item) }
-}
-
-/// Показано ли у иконки настоящее меню (AXMenu с размером): такое закрывается кликом мимо само.
-pub fn app_menu_shown(pid: i32, index: usize) -> bool {
-    app_item(pid, index).is_some_and(|item| menu_shown(&item))
 }
 
 fn menu_shown(item: &AXUIElement) -> bool {

@@ -2,11 +2,11 @@
 //!
 //! - **Ручной режим.** Строку прячет ограничение видимости: свёрнутой видно только правее `<`,
 //!   раскрытой — всё, кроме приложений панели. Копия на время меню разрешает своё приложение,
-//!   и оно встаёт вплотную к `<`. Не нажалось через Accessibility — остаётся у `<` до
+//!   и оно встаёт вплотную к `<`. Не открылось от клика — остаётся у `<` до
 //!   сворачивания строки, его нажимают самим.
 //! - **Авто.** В панели то, что ушло за системную `»`; копия нажимает `»` под шторкой.
 //!
-//! Мышь Nook не трогает: иконки нажимаются только через Accessibility.
+//! Значок копии нажимает один настоящий клик мыши с возвратом курсора.
 //!   Ограничения нет механизма или Nook не в «Программах» — панель всегда в авто.
 //!
 //! Чтения и снимки идут в фоне; каждый результат несёт поколение строки и отбрасывается, если
@@ -597,11 +597,24 @@ impl Controller {
         let press = self.ivars().presses.get() + 1;
         self.ivars().presses.set(press);
         let reveal = self.mode() == Mode::Manual;
-        let by_click = super::press::needs_click(&app);
-        let expect = self.ivars().apps.borrow().expects(&key, button);
-        if self.dispatch(Event::CloneClick { click: Click { id, button }, press, reveal, by_click, expect }) == Effect::None {
+        let left_open =
+            self.ivars().apps.borrow_mut().left_open(&key, button, crate::windows::any_onscreen).is_some();
+        if self.dispatch(Event::CloneClick { click: Click { id, button }, press, reveal, left_open }) == Effect::None {
             log::debug!("копия: {app} — строка занята, клик пропущен");
         }
+    }
+
+    /// Окно, которое кнопка копии оставила открытым, выводится вперёд вместо клика по значку.
+    pub(super) fn focus_left_open(&self, click: Click) {
+        let Some(key) = self.key_of(click.id) else { return };
+        let pid = self.ivars().apps.borrow_mut().left_open(&key, click.button, crate::windows::any_onscreen);
+        let Some(pid) = pid else { return };
+        log::debug!("копия: {key} держит окно открытым — вывожу его вперёд");
+        std::thread::spawn(move || {
+            if !crate::agent::focus_app(pid) {
+                log::warn!("копия: {key} не вышло вперёд");
+            }
+        });
     }
 
     /// Данные нового нажатия копии `id`: ключ иконки и число значков приложения по реестру.

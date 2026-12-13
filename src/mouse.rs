@@ -25,9 +25,6 @@ pub enum Button {
     Right,
 }
 
-/// Метка событий мыши самого Nook: перехват кликов мимо меню их пропускает.
-pub const NOOK_EVENT: i64 = 0x4E6F6F6B;
-
 /// Кликает кнопкой `button` в `point` (глобальные координаты, верх экрана — 0) и возвращает
 /// курсор. Ложь — кнопку мыши так и не отпустили: клик помешал бы руке пользователя.
 pub fn click_at(point: CGPoint, button: Button) -> bool {
@@ -52,7 +49,6 @@ pub fn click_at(point: CGPoint, button: Button) -> bool {
     for kind in kinds {
         let event = CGEvent::new_mouse_event(Some(&source), kind, point, mouse_button);
         CGEvent::set_integer_value_field(event.as_deref(), CGEventField::MouseEventClickState, 1);
-        CGEvent::set_integer_value_field(event.as_deref(), CGEventField::EventSourceUserData, NOOK_EVENT);
         CGEvent::post(CGEventTapLocation::HIDEventTap, event.as_deref());
         thread::sleep(CLICK_HOLD);
     }

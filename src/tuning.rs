@@ -64,6 +64,10 @@ pub const CLICK_SETTLE: Duration = Duration::from_millis(10);
 pub const CLICK_RELEASE_TIMEOUT: Duration = Duration::from_millis(1000);
 /// Сколько ждать, пока проявленная иконка нарисуется у `<`.
 pub const REVEAL_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Опрос строки, пока проявленная иконка встаёт: кадр экрана.
+pub const REVEAL_POLL: Duration = Duration::from_millis(16);
+/// Сколько выделение значка может прийти раньше окна: дольше без окна — всплывающее окно.
+pub const SELECTION_GRACE: Duration = Duration::from_millis(150);
 pub const MENU_MAX_OPEN: Duration = Duration::from_secs(120);
 /// Столько опросов подряд у приложения не должно быть окон меню, чтобы считать его закрытым.
 pub const MENU_CLOSED_POLLS: u32 = 6;
