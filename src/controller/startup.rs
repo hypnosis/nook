@@ -23,7 +23,6 @@ impl Controller {
         items.spacer.setVisible(uses_spacer());
 
         *self.ivars().items.borrow_mut() = Some(items);
-        self.ivars().bar.set(super::state::Bar::Expanded);
         self.setup_panel();
         self.load_icons();
 
@@ -158,9 +157,7 @@ impl Controller {
             );
         }
         // Нажатие или проход снимков уже держат строку: свернёт их конец, не размещение.
-        if !self.collapsed() && !self.busy() {
-            self.collapse();
-        }
+        self.dispatch(super::state::Event::Placed);
     }
 }
 

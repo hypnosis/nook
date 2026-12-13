@@ -18,8 +18,9 @@ pub enum Bar {
     Expanded,
     /// Идёт нажатие копии.
     Pressing(Press),
-    /// Приложение не нажалось и стоит у `<`, пока его не откроют и закроют.
-    Kept,
+    /// Приложение не нажалось и стоит у `<`, пока его не откроют и закроют. `menu` — его меню
+    /// открыто сейчас, `opened` — его уже открывали.
+    Kept { menu: bool, opened: bool },
     /// Проход снимков: ограничение на миг снято. `click` — кликнутая во время прохода копия,
     /// она нажмётся после него.
     Shooting { collapse: bool, click: Option<Click> },
@@ -90,10 +91,18 @@ pub enum After {
 pub enum Event {
     /// Пользователь кликнул `<`.
     AnchorClick,
-    /// Таймер автосворачивания дожил: мышь ушла.
-    Timer,
-    /// Клик в другом приложении вне строки меню.
-    ClickOutside,
+    /// Таймер автосворачивания дожил. `held` — строку держат: мышь на строке или панели,
+    /// работа в редакторе.
+    Timer { held: bool },
+    /// Клик в другом приложении вне строки меню. `held` — строку держат или на экране чьё-то
+    /// меню: клик сначала закрывает его.
+    ClickOutside { held: bool },
+    /// Строку просят раскрыть: редактор настроек или нарушенный порядок.
+    ExpandAsked,
+    /// Свои элементы строки размещены: стартовое сворачивание.
+    Placed,
+    /// Строка свернулась: порядок цел.
+    CollapseDone,
     /// Клик по копии в панели: `press` — номер нового нажатия, `reveal` — ручной режим,
     /// `left_open` — окно, которое эта кнопка открыла у значка раньше, сейчас на экране.
     CloneClick { click: Click, press: u64, reveal: bool, left_open: bool },
@@ -107,8 +116,8 @@ pub enum Event {
     /// Пора снимать иконки.
     ShootStart,
     ShootDone,
-    /// Меню оставленного у `<` приложения открыли и закрыли.
-    KeptClosed,
+    /// Меню оставленного у `<` приложения открылось или закрылось.
+    KeptMenu { open: bool },
 }
 
 /// Что сделать после перехода.
@@ -116,7 +125,7 @@ pub enum Event {
 pub enum Effect {
     None,
     Expand,
-    /// Свернуть, если порядок цел; иначе строка остаётся раскрытой.
+    /// Свернуть, если порядок цел: удалось — придёт `CollapseDone`; иначе строка остаётся раскрытой.
     Collapse,
     /// Отложить таймер: строку держит работа.
     RearmTimer,
@@ -145,27 +154,37 @@ pub fn next(bar: Bar, event: Event) -> (Bar, Effect) {
     use Bar::*;
     use Event::*;
     match (bar, event) {
-        (Collapsed, AnchorClick) => (Expanded, Effect::Expand),
+        (Collapsed, AnchorClick | ExpandAsked) => (Expanded, Effect::Expand),
         (Collapsed, _) => (Collapsed, Effect::None),
 
-        (Expanded | Kept, AnchorClick | Timer | ClickOutside) => (bar, Effect::Collapse),
-        // Меню оставленного приложения закрыли: оно больше не держится у `<`.
-        (Expanded | Kept, KeptClosed) => (Expanded, Effect::Collapse),
+        // Держат строку или клик закрывает чьё-то меню: не сворачивать.
+        (_, Timer { held: true } | ClickOutside { held: true }) => (bar, Effect::None),
+
+        (Expanded | Kept { .. }, CollapseDone) => (Collapsed, Effect::None),
+        (Expanded | Kept { .. }, AnchorClick) => (bar, Effect::Collapse),
+        (Expanded, Placed | Timer { .. } | ClickOutside { .. }) => (bar, Effect::Collapse),
+        // Спрятать значок с открытым меню нельзя: приложение может его больше не открыть.
+        (Kept { menu: true, .. }, Timer { .. }) => (bar, Effect::RearmTimer),
+        (Kept { menu: true, .. }, ClickOutside { .. }) => (bar, Effect::None),
+        (Kept { .. }, Timer { .. } | ClickOutside { .. }) => (bar, Effect::Collapse),
+        (Kept { .. }, KeptMenu { open: true }) => (Kept { menu: true, opened: true }, Effect::None),
+        // Меню оставленного приложения открыли и закрыли: оно больше не держится у `<`.
+        (Kept { opened: true, .. }, KeptMenu { open: false }) => (Expanded, Effect::Collapse),
         // Окно, открытое этой кнопкой, ещё на экране: клик по значку его бы закрыл.
-        (Expanded | Kept, CloneClick { click, left_open: true, .. }) => (bar, Effect::Focus(click)),
-        (Expanded | Kept, CloneClick { click, press, reveal, .. }) => {
+        (Expanded | Kept { .. }, CloneClick { click, left_open: true, .. }) => (bar, Effect::Focus(click)),
+        (Expanded | Kept { .. }, CloneClick { click, press, reveal, .. }) => {
             let press = Press { id: press, click, reveal, collapse: false, overflow: false, phase: Phase::Revealing };
             (Pressing(press), Effect::Reveal)
         }
         (Expanded, ShootStart) => (Shooting { collapse: false, click: None }, Effect::StartShoot),
-        (Expanded | Kept, _) => (bar, Effect::None),
+        (Expanded | Kept { .. }, _) => (bar, Effect::None),
 
         (Pressing(press), event) => pressing(press, event),
 
         // Проход короткий и снимает ограничение: просьба свернуть и клик по копии ждут его конца.
-        (Shooting { click, .. }, AnchorClick | ClickOutside) => (Shooting { collapse: true, click }, Effect::None),
+        (Shooting { click, .. }, AnchorClick | ClickOutside { .. }) => (Shooting { collapse: true, click }, Effect::None),
         (Shooting { collapse, .. }, CloneClick { click, .. }) => (Shooting { collapse, click: Some(click) }, Effect::None),
-        (Shooting { .. }, Timer) => (bar, Effect::RearmTimer),
+        (Shooting { .. }, Timer { .. }) => (bar, Effect::RearmTimer),
         (Shooting { collapse: true, .. }, ShootDone) => (Expanded, Effect::Collapse),
         (Shooting { click: Some(click), .. }, ShootDone) => (Expanded, Effect::PressQueued(click)),
         (Shooting { .. }, ShootDone) => (Expanded, Effect::None),
@@ -196,16 +215,16 @@ fn pressing(press: Press, event: Event) -> (Bar, Effect) {
     let with = |phase: Phase, effect: Effect| (Bar::Pressing(Press { phase, ..press }), effect);
     let collapsing = Press { collapse: true, ..press };
     match (press.phase, event) {
-        (_, Event::Timer) => (bar, Effect::RearmTimer),
+        (_, Event::Timer { .. }) => (bar, Effect::RearmTimer),
 
         // Просьба закрыть одна, откуда бы ни пришла — клик по `<` или мимо: строка свернётся,
         // открытое закрывается. Таймер не закрывает: под ним мышь может быть в окне приложения.
-        (Open { menu }, Event::AnchorClick | Event::ClickOutside) => {
+        (Open { menu }, Event::AnchorClick | Event::ClickOutside { .. }) => {
             (Bar::Pressing(Press { phase: Closing, ..collapsing }), Effect::Close { menu })
         }
-        (Closing | Hiding { .. }, Event::AnchorClick | Event::ClickOutside) => (bar, Effect::None),
+        (Closing | Hiding { .. }, Event::AnchorClick | Event::ClickOutside { .. }) => (bar, Effect::None),
         // Просьба до открытия: нажатие не начнётся, а открывшееся окно закроется.
-        (_, Event::AnchorClick | Event::ClickOutside) => (Bar::Pressing(collapsing), Effect::None),
+        (_, Event::AnchorClick | Event::ClickOutside { .. }) => (Bar::Pressing(collapsing), Effect::None),
 
         (Revealing, Event::Revealed { reveal: Reveal::Ready { overflow }, .. }) => {
             let press = Press { overflow, ..press };
@@ -252,7 +271,7 @@ fn end(press: Press, after: After) -> (Bar, Effect) {
         _ if press.reveal => After::Collapse,
         _ => After::Stay,
     };
-    let bar = if after == After::Keep { Bar::Kept } else { Bar::Expanded };
+    let bar = if after == After::Keep { Bar::Kept { menu: false, opened: false } } else { Bar::Expanded };
     (bar, Effect::EndPress(after))
 }
 
@@ -271,6 +290,9 @@ mod tests {
     const LEFT: Click = Click { id: 7, button: Button::Left };
     const RIGHT: Click = Click { id: 7, button: Button::Right };
     const SHOOTING: Bar = Bar::Shooting { collapse: false, click: None };
+    const KEPT: Bar = Bar::Kept { menu: false, opened: false };
+    const OUTSIDE: Event = Event::ClickOutside { held: false };
+    const TIMER: Event = Event::Timer { held: false };
 
     fn clone_click(click: Click, reveal: bool) -> Event {
         Event::CloneClick { click, press: 1, reveal, left_open: false }
@@ -311,14 +333,14 @@ mod tests {
     #[test]
     fn miss_keeps_app_without_second_click() {
         let (bar, effect) = run(start(LEFT, true), &[READY, Event::NotOpened { press: 1 }]);
-        assert_eq!((bar, effect), (Bar::Kept, Effect::EndPress(After::Keep)));
+        assert_eq!((bar, effect), (KEPT, Effect::EndPress(After::Keep)));
     }
 
     #[test]
     fn window_left_open_is_focused_without_click() {
         let click = Event::CloneClick { click: LEFT, press: 1, reveal: true, left_open: true };
         assert_eq!(next(Bar::Expanded, click), (Bar::Expanded, Effect::Focus(LEFT)));
-        assert_eq!(next(Bar::Kept, click), (Bar::Kept, Effect::Focus(LEFT)));
+        assert_eq!(next(KEPT, click), (KEPT, Effect::Focus(LEFT)));
     }
 
     #[test]
@@ -338,7 +360,7 @@ mod tests {
 
     #[test]
     fn click_outside_closes_popover_like_anchor_click() {
-        let (bar, effect) = run(start(LEFT, false), &[READY, POPOVER, Event::ClickOutside]);
+        let (bar, effect) = run(start(LEFT, false), &[READY, POPOVER, OUTSIDE]);
         assert_eq!(effect, Effect::Close { menu: false });
         assert_eq!(phase(bar), Phase::Closing);
         assert_eq!(next(bar, Event::Closed { press: 1 }), (Bar::Expanded, Effect::EndPress(After::Collapse)));
@@ -378,7 +400,7 @@ mod tests {
     #[test]
     fn count_mismatch_keeps_app() {
         let (bar, _) = run(start(LEFT, true), &[Event::Revealed { press: 1, reveal: Reveal::Mismatch }]);
-        assert_eq!(bar, Bar::Kept);
+        assert_eq!(bar, KEPT);
     }
 
     #[test]
@@ -398,13 +420,13 @@ mod tests {
     #[test]
     fn timer_does_not_close_open_window() {
         let (bar, _) = run(start(LEFT, true), &[READY, POPOVER]);
-        assert_eq!(next(bar, Event::Timer), (bar, Effect::RearmTimer));
+        assert_eq!(next(bar, TIMER), (bar, Effect::RearmTimer));
     }
 
     #[test]
     fn timer_waits_for_press() {
         let bar = start(LEFT, true);
-        assert_eq!(next(bar, Event::Timer), (bar, Effect::RearmTimer));
+        assert_eq!(next(bar, TIMER), (bar, Effect::RearmTimer));
     }
 
     #[test]
@@ -415,13 +437,50 @@ mod tests {
     }
 
     #[test]
-    fn closed_kept_app_leaves_kept_state() {
-        assert_eq!(next(Bar::Kept, Event::KeptClosed), (Bar::Expanded, Effect::Collapse));
+    fn kept_app_leaves_after_its_menu_was_opened_and_closed() {
+        assert_eq!(next(KEPT, Event::KeptMenu { open: false }), (KEPT, Effect::None));
+        let (open, effect) = next(KEPT, Event::KeptMenu { open: true });
+        assert_eq!((open, effect), (Bar::Kept { menu: true, opened: true }, Effect::None));
+        assert_eq!(next(open, Event::KeptMenu { open: false }), (Bar::Expanded, Effect::Collapse));
+    }
+
+    #[test]
+    fn open_menu_of_kept_app_holds_bar_except_for_anchor_click() {
+        let open = Bar::Kept { menu: true, opened: true };
+        assert_eq!(next(open, OUTSIDE), (open, Effect::None));
+        assert_eq!(next(open, TIMER), (open, Effect::RearmTimer));
+        assert_eq!(next(open, Event::AnchorClick), (open, Effect::Collapse));
+        assert_eq!(next(KEPT, TIMER), (KEPT, Effect::Collapse));
+    }
+
+    #[test]
+    fn held_bar_ignores_timer_and_click_outside() {
+        assert_eq!(next(Bar::Expanded, Event::Timer { held: true }), (Bar::Expanded, Effect::None));
+        assert_eq!(next(Bar::Expanded, Event::ClickOutside { held: true }), (Bar::Expanded, Effect::None));
+        let (bar, _) = run(start(RIGHT, true), &[READY, MENU]);
+        assert_eq!(next(bar, Event::ClickOutside { held: true }), (bar, Effect::None));
+    }
+
+    #[test]
+    fn bar_is_collapsed_only_by_collapse_result() {
+        assert_eq!(next(Bar::Expanded, Event::AnchorClick), (Bar::Expanded, Effect::Collapse));
+        assert_eq!(next(Bar::Expanded, Event::CollapseDone), (Bar::Collapsed, Effect::None));
+        assert_eq!(next(KEPT, Event::CollapseDone), (Bar::Collapsed, Effect::None));
+        assert_eq!(next(start(LEFT, true), Event::CollapseDone).1, Effect::None);
+    }
+
+    #[test]
+    fn expand_request_and_placement_go_through_machine() {
+        assert_eq!(next(Bar::Collapsed, Event::ExpandAsked), (Bar::Expanded, Effect::Expand));
+        assert_eq!(next(Bar::Expanded, Event::ExpandAsked), (Bar::Expanded, Effect::None));
+        assert_eq!(next(Bar::Expanded, Event::Placed), (Bar::Expanded, Effect::Collapse));
+        assert_eq!(next(start(LEFT, true), Event::Placed).1, Effect::None);
+        assert_eq!(next(SHOOTING, Event::Placed), (SHOOTING, Effect::None));
     }
 
     #[test]
     fn click_outside_collapses_expanded_bar() {
-        assert_eq!(next(Bar::Expanded, Event::ClickOutside), (Bar::Expanded, Effect::Collapse));
+        assert_eq!(next(Bar::Expanded, OUTSIDE), (Bar::Expanded, Effect::Collapse));
     }
 
     #[test]

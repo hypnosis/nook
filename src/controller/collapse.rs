@@ -31,14 +31,11 @@ impl Controller {
     /// держит редактор или открыто меню: клик сначала закрывает меню, спрятать значок с
     /// открытым меню нельзя — приложение может его больше не открыть.
     pub(super) fn mouse_clicked(&self) {
-        if self.collapsed() || self.keeps_expanded() || self.kept_menu_open() {
+        if self.collapsed() {
             return;
         }
-        if crate::windows::any_popup_menu() {
-            log::debug!("строка: клик мимо при открытом меню — не сворачиваю");
-            return;
-        }
-        self.dispatch(Event::ClickOutside);
+        let held = self.keeps_expanded() || crate::windows::any_popup_menu();
+        self.dispatch(Event::ClickOutside { held });
     }
 
     /// Таймер коллапса дожил: мышь была вне полосы `COLLAPSE_DELAY`. Мышь снова в строке или над
@@ -46,14 +43,7 @@ impl Controller {
     /// таймер ждёт ещё срок.
     pub(super) fn auto_collapse(&self) {
         self.ivars().collapse_timer.borrow_mut().take();
-        if self.collapsed() || self.keeps_expanded() {
-            return;
-        }
-        if self.kept_menu_open() {
-            self.arm_collapse_timer();
-            return;
-        }
-        self.dispatch(Event::Timer);
+        self.dispatch(Event::Timer { held: self.keeps_expanded() });
     }
 
     /// Строку держит мышь на строке или панели и работа в редакторе: окно настроек активно.
@@ -78,7 +68,10 @@ impl Controller {
     pub(super) fn dispatch(&self, event: Event) -> Effect {
         let before = self.ivars().bar.get();
         let (bar, effect) = state::next(before, event);
-        log::debug!("строка: {event:?}: {before:?} → {bar:?}, {effect:?}");
+        // Свёрнутая строка почти всё пропускает: такие события в лог не идут.
+        if before != Bar::Collapsed || bar != before {
+            log::debug!("строка: {event:?}: {before:?} → {bar:?}, {effect:?}");
+        }
         self.ivars().bar.set(bar);
         self.publish_press(bar);
         match effect {
@@ -104,7 +97,6 @@ impl Controller {
     /// Раскрывает строку.
     pub(super) fn expand(&self) {
         let Some(items) = self.items() else { return };
-        self.ivars().bar.set(Bar::Expanded);
         log::debug!("строка: раскрываю");
         items.spacer.setLength(NARROW_ITEM_WIDTH);
         status_bar::set_anchor_symbol(&items, self.mtm(), ANCHOR_SYMBOL_SHOWN);
@@ -128,7 +120,7 @@ impl Controller {
             self.stay_expanded();
             return;
         }
-        self.ivars().bar.set(Bar::Collapsed);
+        self.dispatch(Event::CollapseDone);
         // С ограничением видимости спейсера в строке нет: прячет macOS по списку.
         let spacer_width = if super::panel::uses_spacer() { self.hidden_width() } else { NARROW_ITEM_WIDTH };
         log::debug!("строка: сворачиваю");
@@ -178,9 +170,7 @@ impl Controller {
     /// Показывает знак блокировки на якоре и оставляет всё как есть.
     /// Порядок нарушен: спейсер узкий, иконки раскрыты, на якоре ⚠.
     pub(super) fn show_blocked(&self, order: Order, coords: &str) {
-        if self.collapsed() {
-            self.expand();
-        }
+        self.dispatch(Event::ExpandAsked);
         let Some(items) = self.items() else { return };
         items.spacer.setLength(NARROW_ITEM_WIDTH);
         status_bar::set_anchor_symbol(&items, self.mtm(), ANCHOR_SYMBOL_BLOCKED);

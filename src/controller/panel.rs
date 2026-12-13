@@ -26,7 +26,7 @@ use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSArray, NSBundle, NSNumber, NSSize};
 
 use super::press::{index_of, menu_open, Before};
-use super::state::{Click, Effect, Event};
+use super::state::{Bar, Click, Effect, Event};
 use super::{on_main, on_main_wait, Controller};
 use crate::agent::{self, IconWindow};
 use crate::layout::{self, app_of, Mode, Rows};
@@ -64,8 +64,6 @@ pub(super) struct Kept {
     index: usize,
     /// Что было у приложения до того: эти окна и выделение не считаются его меню.
     before: Before,
-    /// Меню уже открывали.
-    opened: bool,
 }
 
 impl Kept {
@@ -75,7 +73,7 @@ impl Kept {
         let app = app_of(icon)?.to_string();
         let index = index_of(&icon.key);
         let before = before.unwrap_or_else(|| Before::of(icon.pid, index));
-        Some(Self { app, pid: icon.pid, index, before, opened: false })
+        Some(Self { app, pid: icon.pid, index, before })
     }
 
     fn menu_open(&self) -> bool {
@@ -225,7 +223,7 @@ impl Controller {
             return;
         }
         let over_panel = self.ivars().panel.borrow().as_ref().is_some_and(crate::panel::Panel::contains_mouse);
-        if self.ivars().bar.get() != super::state::Bar::Expanded || over_panel || crate::auto_collapse::mouse_in_menu_bar_strip(self.mtm()) {
+        if self.ivars().bar.get() != Bar::Expanded || over_panel || crate::auto_collapse::mouse_in_menu_bar_strip(self.mtm()) {
             log::debug!("панель: сверка пропущена — строка занята, мышь в строке или над панелью");
             return;
         }
@@ -341,7 +339,7 @@ impl Controller {
         let mut asked: Vec<String> = known.iter().filter_map(|(key, _)| split_key(key)).map(|(app, _)| app.to_string()).collect();
         let ids = self.shroud_ids();
         // Проявленное у `<` приложение подсвечено или открыто: снимок взял бы подсветку.
-        let shoot = self.ivars().kept.borrow().is_none();
+        let shoot = !matches!(self.ivars().bar.get(), Bar::Kept { .. });
         let panel_apps = if self.mode() == Mode::Manual { crate::settings::panel_apps() } else { Vec::new() };
         asked.extend(panel_apps.iter().cloned());
         // Иконка, что только встала на место, ещё может долетать после переноса или появления.
@@ -542,7 +540,7 @@ impl Controller {
         let anchor_window = self.items().and_then(|items| items.anchor.button(mtm)).and_then(|button| button.window());
         let mut panel = self.ivars().panel.borrow_mut();
         let Some(panel) = panel.as_mut() else { return };
-        let revealing = self.busy() || self.ivars().kept.borrow().is_some();
+        let revealing = self.busy() || matches!(self.ivars().bar.get(), Bar::Kept { .. });
         if !crate::settings::show_panel() || ids.is_empty() || self.collapsed() || revealing {
             panel.hide();
             return;
@@ -582,9 +580,7 @@ impl Controller {
 
     /// Раздел «Расположение» открыт: строка раскрывается, чтобы снять основной ряд.
     pub(super) fn editor_needs_icons(&self) {
-        if self.collapsed() {
-            self.expand();
-        } else {
+        if self.dispatch(Event::ExpandAsked) != Effect::Expand {
             self.render_editor();
             self.tick_read();
         }
@@ -624,28 +620,22 @@ impl Controller {
         Some(super::press::Work::new(press, key, expected))
     }
 
-    /// У приложения, оставленного у `<`, открыто меню: строку не сворачивать.
-    pub(super) fn kept_menu_open(&self) -> bool {
-        self.ivars().kept.borrow().as_ref().is_some_and(Kept::menu_open)
-    }
-
-    /// Тик: меню приложения, оставленного у `<`, открыли и закрыли — оно прячется.
+    /// Тик: сообщает машине, открылось или закрылось меню приложения, оставленного у `<`.
+    /// Машина отпустила приложение — ограничение и панель возвращаются к строке.
     fn follow_kept(&self) {
-        let closed = match self.ivars().kept.borrow_mut().as_mut() {
-            Some(kept) if kept.menu_open() => {
-                kept.opened = true;
-                false
-            }
-            Some(kept) => kept.opened,
-            None => false,
-        };
-        if closed {
-            self.ivars().kept.take();
-            self.dispatch(Event::KeptClosed);
-            if !self.collapsed() {
-                self.apply_restriction();
-                self.render_panel();
-            }
+        let Bar::Kept { menu, .. } = self.ivars().bar.get() else { return };
+        let open = self.ivars().kept.borrow().as_ref().is_some_and(Kept::menu_open);
+        if open == menu {
+            return;
+        }
+        self.dispatch(Event::KeptMenu { open });
+        if matches!(self.ivars().bar.get(), Bar::Kept { .. }) {
+            return;
+        }
+        self.ivars().kept.take();
+        if !self.collapsed() {
+            self.apply_restriction();
+            self.render_panel();
         }
     }
 
