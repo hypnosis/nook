@@ -25,7 +25,7 @@ use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSArray, NSBundle, NSNumber, NSSize};
 
-use super::press::{index_of, menu_open};
+use super::press::{index_of, menu_open, Before};
 use super::state::{Click, Effect, Event};
 use super::{on_main, on_main_wait, Controller};
 use crate::agent::{self, IconWindow};
@@ -62,19 +62,20 @@ pub(super) struct Kept {
     pid: i32,
     /// Номер иконки приложения слева направо.
     index: usize,
-    /// Окна приложения, что были до того: они не считаются его меню.
-    before: Vec<u32>,
+    /// Что было у приложения до того: эти окна и выделение не считаются его меню.
+    before: Before,
     /// Меню уже открывали.
     opened: bool,
 }
 
 impl Kept {
-    /// Приложение иконки `icon` остаётся у `<`. Окна меню из `before` (без него — нынешние)
-    /// его меню не считаются.
-    pub(super) fn new(icon: &IconWindow, before: Option<Vec<u32>>) -> Option<Self> {
+    /// Приложение иконки `icon` остаётся у `<`. Что было в `before` (без него — сейчас), его
+    /// меню не считается.
+    pub(super) fn new(icon: &IconWindow, before: Option<Before>) -> Option<Self> {
         let app = app_of(icon)?.to_string();
-        let before = before.unwrap_or_else(|| crate::windows::menu_windows_of(icon.pid));
-        Some(Self { app, pid: icon.pid, index: index_of(&icon.key), before, opened: false })
+        let index = index_of(&icon.key);
+        let before = before.unwrap_or_else(|| Before::of(icon.pid, index));
+        Some(Self { app, pid: icon.pid, index, before, opened: false })
     }
 
     fn menu_open(&self) -> bool {
@@ -597,7 +598,8 @@ impl Controller {
         self.ivars().presses.set(press);
         let reveal = self.mode() == Mode::Manual;
         let by_click = super::press::needs_click(&app);
-        if self.dispatch(Event::CloneClick { click: Click { id, button }, press, reveal, by_click }) == Effect::None {
+        let expect = self.ivars().apps.borrow().expects(&key, button);
+        if self.dispatch(Event::CloneClick { click: Click { id, button }, press, reveal, by_click, expect }) == Effect::None {
             log::debug!("копия: {app} — строка занята, клик пропущен");
         }
     }

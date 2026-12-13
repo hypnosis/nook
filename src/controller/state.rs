@@ -42,6 +42,11 @@ pub struct Press {
     pub stay: bool,
     /// Ради нажатия раскрыта `»`: в конце её надо закрыть.
     pub overflow: bool,
+    /// Что эта кнопка открывала у значка раньше: не открылось ничего — приложение было не в том
+    /// состоянии, клик повторяется один раз.
+    pub expect: Option<Opened>,
+    /// Клик уже повторён.
+    pub retried: bool,
     pub phase: Phase,
 }
 
@@ -57,7 +62,7 @@ pub enum Phase {
     /// Открыто меню или всплывающее окно; ждём закрытия. `menu` — меню, `shown` — оно видно
     /// сейчас: только видимое меню перехватывает клики мимо.
     Open { menu: bool, shown: bool },
-    /// Клик по `<` или мимо: окна приложения закрываются.
+    /// Просили закрыть — кликом по `<` или мимо: окна приложения закрываются.
     Closing,
     /// Нажатие кончилось, `»` закрывается; потом строка делает `then`.
     Hiding { then: After },
@@ -103,8 +108,9 @@ pub enum Event {
     /// Клик в другом приложении вне строки меню.
     ClickOutside,
     /// Клик по копии в панели: `press` — номер нового нажатия, `reveal` — ручной режим,
-    /// `by_click` — приложение открывается только настоящим кликом.
-    CloneClick { click: Click, press: u64, reveal: bool, by_click: bool },
+    /// `by_click` — приложение открывается только настоящим кликом, `expect` — что эта кнопка
+    /// открывала у значка раньше.
+    CloneClick { click: Click, press: u64, reveal: bool, by_click: bool, expect: Option<Opened> },
     Revealed { press: u64, reveal: Reveal },
     Opened { press: u64, opened: Opened },
     NotOpened { press: u64 },
@@ -141,16 +147,26 @@ pub enum Effect {
     Reveal,
     /// Нажать иконку через Accessibility и ждать окно.
     PressAx,
-    /// Настоящий клик и ожидание окна; `fallback` — Accessibility не открыло ничего.
-    Click { button: Button, fallback: bool },
+    /// Настоящий клик и ожидание окна.
+    Click { button: Button, attempt: Attempt },
     /// Ждать, пока окна приложения закроются.
     Watch,
-    /// Закрыть окна приложения; `menu` — открыто меню, `escaped` — перехват уже отправил Esc.
-    Close { menu: bool, escaped: bool },
+    /// Закрыть окна приложения; `escaped` — перехват уже отправил Esc.
+    Close { escaped: bool },
     /// Закрыть `»`, раскрытую ради нажатия.
     Unreveal,
     /// Нажатие кончилось.
     EndPress(After),
+}
+
+/// Зачем настоящий клик.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attempt {
+    First,
+    /// Accessibility не открыло ничего.
+    Fallback,
+    /// Клик не открыл того, что эта кнопка открывала раньше.
+    Retry,
 }
 
 /// Переход: новое состояние и действие.
@@ -164,8 +180,19 @@ pub fn next(bar: Bar, event: Event) -> (Bar, Effect) {
         (Expanded | Kept, AnchorClick | Timer | ClickOutside) => (bar, Effect::Collapse),
         // Меню оставленного приложения закрыли: оно больше не держится у `<`.
         (Expanded | Kept, KeptClosed) => (Expanded, Effect::Collapse),
-        (Expanded | Kept, CloneClick { click, press, reveal, by_click }) => {
-            let press = Press { id: press, click, reveal, by_click, collapse: false, stay: false, overflow: false, phase: Phase::Revealing };
+        (Expanded | Kept, CloneClick { click, press, reveal, by_click, expect }) => {
+            let press = Press {
+                id: press,
+                click,
+                reveal,
+                by_click,
+                collapse: false,
+                stay: false,
+                overflow: false,
+                expect,
+                retried: false,
+                phase: Phase::Revealing,
+            };
             (Pressing(press), Effect::Reveal)
         }
         (Expanded, ShootStart) => (Shooting { collapse: false, click: None }, Effect::StartShoot),
@@ -211,13 +238,13 @@ fn pressing(press: Press, event: Event) -> (Bar, Effect) {
     match (press.phase, event) {
         (_, Event::Timer) => (bar, Effect::RearmTimer),
 
-        // Пользователь главнее открытого окна: строка свернётся, окна закрываются.
-        (Open { menu, .. }, Event::AnchorClick) => {
-            (Bar::Pressing(Press { phase: Closing, ..collapsing }), Effect::Close { menu, escaped: false })
+        // Просьба закрыть одна, откуда бы ни пришла — клик по `<` или мимо: строка свернётся,
+        // открытое закрывается. Таймер не закрывает: под ним мышь может быть в окне приложения.
+        (Open { .. }, Event::AnchorClick | Event::ClickOutside) => {
+            (Bar::Pressing(Press { phase: Closing, ..collapsing }), Effect::Close { escaped: false })
         }
         (Closing | Hiding { .. }, Event::AnchorClick | Event::ClickOutside) => (bar, Effect::None),
-        // Клик мимо сам закрывает меню копии: нажатие не прерывается, строка свернётся после.
-        // Клик по `<` до открытия — нажатие не начнётся, а открывшееся окно закроется.
+        // Просьба до открытия: нажатие не начнётся, а открывшееся окно закроется.
         (_, Event::AnchorClick | Event::ClickOutside) => (Bar::Pressing(collapsing), Effect::None),
 
         (Revealing, Event::Revealed { reveal: Reveal::Ready { overflow }, .. }) => {
@@ -226,7 +253,7 @@ fn pressing(press: Press, event: Event) -> (Bar, Effect) {
                 return finish(press, After::Collapse);
             }
             let (phase, effect) = match press.click.button == Button::Right || press.by_click {
-                true => (Clicking, Effect::Click { button: press.click.button, fallback: false }),
+                true => (Clicking, Effect::Click { button: press.click.button, attempt: Attempt::First }),
                 false => (PressingAx, Effect::PressAx),
             };
             (Bar::Pressing(Press { phase, ..press }), effect)
@@ -236,21 +263,23 @@ fn pressing(press: Press, event: Event) -> (Bar, Effect) {
 
         // Accessibility не открыло ничего: приложение ждёт события мыши.
         (PressingAx, Event::NotOpened { .. }) if !press.collapse => {
-            with(Clicking, Effect::Click { button: Button::Left, fallback: true })
+            with(Clicking, Effect::Click { button: Button::Left, attempt: Attempt::Fallback })
+        }
+        (Clicking, Event::NotOpened { .. }) if press.expect.is_some() && !press.retried && !press.collapse => {
+            let press = Press { retried: true, ..press };
+            (Bar::Pressing(press), Effect::Click { button: press.click.button, attempt: Attempt::Retry })
         }
         (PressingAx | Clicking, Event::NotOpened { .. }) => finish(press, After::Keep),
         (PressingAx | Clicking, Event::Opened { opened: Opened::Window, .. }) => finish(press, After::Stay),
-        (PressingAx | Clicking, Event::Opened { opened, .. }) if press.collapse => {
-            with(Closing, Effect::Close { menu: opened == Opened::Menu, escaped: false })
-        }
+        (PressingAx | Clicking, Event::Opened { .. }) if press.collapse => with(Closing, Effect::Close { escaped: false }),
         (PressingAx | Clicking, Event::Opened { opened, .. }) => {
             with(Open { menu: opened == Opened::Menu, shown: true }, Effect::Watch)
         }
 
         (Open { menu, .. }, Event::MenuSeen { shown, .. }) => with(Open { menu, shown }, Effect::None),
-        (Open { menu, .. }, Event::MenuTapped { anchor, elsewhere, .. }) => {
+        (Open { .. }, Event::MenuTapped { anchor, elsewhere, .. }) => {
             let press = Press { collapse: press.collapse || anchor, stay: elsewhere, phase: Closing, ..press };
-            (Bar::Pressing(press), Effect::Close { menu, escaped: true })
+            (Bar::Pressing(press), Effect::Close { escaped: true })
         }
         (Open { .. } | Closing, Event::Closed { .. }) => finish(press, After::Stay),
 
@@ -292,7 +321,7 @@ impl Bar {
 
 #[cfg(test)]
 mod tests {
-    use super::{next, After, Bar, Click, Effect, Event, Opened, Phase, Press, Reveal};
+    use super::{next, After, Attempt, Bar, Click, Effect, Event, Opened, Phase, Press, Reveal};
     use crate::mouse::Button;
 
     const LEFT: Click = Click { id: 7, button: Button::Left };
@@ -300,7 +329,11 @@ mod tests {
     const SHOOTING: Bar = Bar::Shooting { collapse: false, click: None };
 
     fn start(click: Click, reveal: bool) -> Bar {
-        let (bar, effect) = next(Bar::Expanded, Event::CloneClick { click, press: 1, reveal, by_click: false });
+        start_expecting(click, reveal, None)
+    }
+
+    fn start_expecting(click: Click, reveal: bool, expect: Option<Opened>) -> Bar {
+        let (bar, effect) = next(Bar::Expanded, Event::CloneClick { click, press: 1, reveal, by_click: false, expect });
         assert_eq!(effect, Effect::Reveal);
         bar
     }
@@ -330,19 +363,42 @@ mod tests {
 
     #[test]
     fn right_click_is_real_click() {
-        assert_eq!(next(start(RIGHT, true), READY).1, Effect::Click { button: Button::Right, fallback: false });
+        assert_eq!(next(start(RIGHT, true), READY).1, Effect::Click { button: Button::Right, attempt: Attempt::First });
     }
 
     #[test]
     fn accessibility_miss_falls_back_to_left_click() {
         let (_, effect) = run(start(LEFT, true), &[READY, Event::NotOpened { press: 1 }]);
-        assert_eq!(effect, Effect::Click { button: Button::Left, fallback: true });
+        assert_eq!(effect, Effect::Click { button: Button::Left, attempt: Attempt::Fallback });
     }
 
     #[test]
     fn real_click_miss_keeps_app() {
         let (bar, effect) = run(start(RIGHT, true), &[READY, Event::NotOpened { press: 1 }]);
         assert_eq!((bar, effect), (Bar::Kept, Effect::EndPress(After::Keep)));
+    }
+
+    #[test]
+    fn miss_of_button_that_opened_before_retries_once() {
+        let bar = start_expecting(RIGHT, true, Some(Opened::Menu));
+        let (bar, effect) = run(bar, &[READY, Event::NotOpened { press: 1 }]);
+        assert_eq!(effect, Effect::Click { button: Button::Right, attempt: Attempt::Retry });
+        assert_eq!(next(bar, Event::NotOpened { press: 1 }), (Bar::Kept, Effect::EndPress(After::Keep)));
+    }
+
+    #[test]
+    fn retried_click_that_opens_is_watched() {
+        let bar = start_expecting(RIGHT, true, Some(Opened::Menu));
+        let (bar, effect) = run(bar, &[READY, Event::NotOpened { press: 1 }, MENU]);
+        assert_eq!(effect, Effect::Watch);
+        assert_eq!(phase(bar), Phase::Open { menu: true, shown: true });
+    }
+
+    #[test]
+    fn collapse_asked_while_waiting_skips_retry() {
+        let bar = start_expecting(RIGHT, true, Some(Opened::Menu));
+        let (bar, effect) = run(bar, &[READY, Event::ClickOutside, Event::NotOpened { press: 1 }]);
+        assert_eq!((bar, effect), (Bar::Expanded, Effect::EndPress(After::Collapse)));
     }
 
     #[test]
@@ -356,7 +412,7 @@ mod tests {
     #[test]
     fn anchor_click_with_open_menu_closes_it() {
         let (bar, effect) = run(start(RIGHT, true), &[READY, MENU, Event::AnchorClick]);
-        assert_eq!(effect, Effect::Close { menu: true, escaped: false });
+        assert_eq!(effect, Effect::Close { escaped: false });
         assert_eq!(next(bar, Event::Closed { press: 1 }), (Bar::Expanded, Effect::EndPress(After::Collapse)));
     }
 
@@ -369,7 +425,7 @@ mod tests {
     #[test]
     fn anchor_click_while_waiting_closes_what_opens() {
         let (_, effect) = run(start(RIGHT, true), &[READY, Event::AnchorClick, MENU]);
-        assert_eq!(effect, Effect::Close { menu: true, escaped: false });
+        assert_eq!(effect, Effect::Close { escaped: false });
     }
 
     #[test]
@@ -381,7 +437,7 @@ mod tests {
     #[test]
     fn tapped_click_closes_with_escape_already_sent() {
         let (bar, effect) = run(start(RIGHT, true), &[READY, MENU, Event::MenuTapped { press: 1, anchor: true, elsewhere: false }]);
-        assert_eq!(effect, Effect::Close { menu: true, escaped: true });
+        assert_eq!(effect, Effect::Close { escaped: true });
         assert_eq!(phase(bar), Phase::Closing);
     }
 
@@ -426,10 +482,19 @@ mod tests {
     }
 
     #[test]
-    fn click_outside_collapses_after_press_without_stopping_it() {
-        let (bar, effect) = run(start(RIGHT, false), &[READY, MENU, Event::ClickOutside]);
-        assert_eq!(effect, Effect::None);
+    fn click_outside_closes_like_anchor_click() {
+        let popover = Event::Opened { press: 1, opened: Opened::Popover };
+        let (bar, effect) = run(start(LEFT, false), &[READY, popover, Event::ClickOutside]);
+        assert_eq!(effect, Effect::Close { escaped: false });
+        assert_eq!(phase(bar), Phase::Closing);
         assert_eq!(next(bar, Event::Closed { press: 1 }), (Bar::Expanded, Effect::EndPress(After::Collapse)));
+    }
+
+    #[test]
+    fn timer_does_not_close_open_window() {
+        let popover = Event::Opened { press: 1, opened: Opened::Popover };
+        let (bar, _) = run(start(LEFT, true), &[READY, popover]);
+        assert_eq!(next(bar, Event::Timer), (bar, Effect::RearmTimer));
     }
 
     #[test]
@@ -441,7 +506,7 @@ mod tests {
     #[test]
     fn second_clone_click_is_ignored_while_pressing() {
         let bar = start(LEFT, true);
-        let again = Event::CloneClick { click: RIGHT, press: 2, reveal: true, by_click: false };
+        let again = Event::CloneClick { click: RIGHT, press: 2, reveal: true, by_click: false, expect: None };
         assert_eq!(next(bar, again), (bar, Effect::None));
     }
 
@@ -464,14 +529,14 @@ mod tests {
 
     #[test]
     fn clone_click_during_shots_is_pressed_after_them() {
-        let click = Event::CloneClick { click: RIGHT, press: 1, reveal: true, by_click: false };
+        let click = Event::CloneClick { click: RIGHT, press: 1, reveal: true, by_click: false, expect: None };
         let (bar, _) = next(SHOOTING, click);
         assert_eq!(next(bar, Event::ShootDone), (Bar::Expanded, Effect::PressQueued(RIGHT)));
     }
 
     #[test]
     fn collapse_during_shots_drops_queued_click() {
-        let click = Event::CloneClick { click: RIGHT, press: 1, reveal: true, by_click: false };
+        let click = Event::CloneClick { click: RIGHT, press: 1, reveal: true, by_click: false, expect: None };
         let (bar, _) = run(SHOOTING, &[click, Event::AnchorClick]);
         assert_eq!(next(bar, Event::ShootDone), (Bar::Expanded, Effect::Collapse));
     }

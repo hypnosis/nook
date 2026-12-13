@@ -5,13 +5,13 @@
 use std::collections::HashSet;
 use std::sync::{Mutex, PoisonError};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use objc2::DefinedClass;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
 use super::panel::{close_overflow, count_matches, open_overflow, split_key, Kept, ShroudIds};
-use super::state::{After, Bar, Effect, Event, Opened, Phase, Press, Reveal};
+use super::state::{After, Attempt, Bar, Effect, Event, Opened, Phase, Press, Reveal};
 use super::{on_main, Controller};
 use crate::agent::{self, IconWindow};
 use crate::layout::{self, app_of};
@@ -30,7 +30,7 @@ pub(super) struct Work {
     expected: Option<usize>,
     /// Иконка в строке, найденная при проявлении.
     icon: Option<IconWindow>,
-    /// Окна приложения до нажатия.
+    /// Что было у приложения до нажатия.
     before: Option<Before>,
     /// Где клик мимо открытого меню значит своё.
     zones: Option<crate::menu_tap::Zones>,
@@ -78,6 +78,16 @@ fn report(event: Event) {
     });
 }
 
+/// Итог ожидания окна: открывшееся запоминается за кнопкой `button`, потом решает машина.
+fn report_opened(id: u64, button: Button, event: Event) {
+    on_main(move |controller| {
+        if let Event::Opened { opened, .. } = event {
+            controller.learn(id, button, opened);
+        }
+        controller.dispatch(event);
+    });
+}
+
 impl Controller {
     /// Пишет снимок машины для фоновых шагов и перехвата. Зовёт только `dispatch`.
     pub(super) fn publish_press(&self, bar: Bar) {
@@ -102,6 +112,14 @@ impl Controller {
             work.replay = replay;
         }
         self.dispatch(Event::MenuTapped { press, anchor, elsewhere: replay.is_some() });
+    }
+
+    /// Запоминает, что открыла кнопка у значка нажатия `press`.
+    fn learn(&self, press: u64, button: Button, opened: Opened) {
+        let work = self.ivars().press.borrow();
+        if let Some(work) = work.as_ref().filter(|work| work.id == press) {
+            self.ivars().apps.borrow_mut().learn(&work.key, button, opened);
+        }
     }
 
     /// Исполняет шаг нажатия, выбранный машиной.
@@ -130,17 +148,25 @@ impl Controller {
             Effect::PressAx => {
                 thread::spawn(move || {
                     agent::press_app_item(icon.pid, index_of(&icon.key));
-                    report(opened_event(id, &icon, &before, wait_opened(&icon, &before), "через Accessibility"));
+                    let opened = opened_event(id, &icon, &before, wait_opened(&icon, &before), "через Accessibility");
+                    report_opened(id, Button::Left, opened);
                 });
             }
-            Effect::Click { button, fallback } => {
-                if fallback {
-                    log::debug!("копия: {app} не открылась через Accessibility — дальше настоящим кликом");
-                    remember_click_app(app);
+            Effect::Click { button, attempt } => {
+                match attempt {
+                    Attempt::First => {}
+                    Attempt::Fallback => {
+                        log::debug!("копия: {app} не открылась через Accessibility — дальше настоящим кликом");
+                        remember_click_app(app);
+                    }
+                    Attempt::Retry => log::debug!(
+                        "копия: {app} не открылась, а эта кнопка открывала {:?} — приложение было в другом состоянии, кликаю ещё раз",
+                        press.expect
+                    ),
                 }
                 thread::spawn(move || {
                     let opened = click_and_wait(&icon, button, &before);
-                    report(opened_event(id, &icon, &before, opened, "настоящим кликом"));
+                    report_opened(id, button, opened_event(id, &icon, &before, opened, "настоящим кликом"));
                 });
             }
             Effect::Watch => {
@@ -149,10 +175,10 @@ impl Controller {
                 }
                 thread::spawn(move || watch_closed(id, &icon, &before));
             }
-            Effect::Close { menu, escaped } => {
+            Effect::Close { escaped } => {
                 let replay = self.ivars().press.borrow_mut().as_mut().and_then(|work| work.replay.take());
                 thread::spawn(move || {
-                    let closed = close_before_collapse(&icon, &before.menus, menu, escaped);
+                    let closed = close_opened(&icon, &before, escaped);
                     if let Some((point, button)) = replay {
                         if closed {
                             log::debug!("копия: клик по строке при открытом меню — повторяю его после закрытия");
@@ -174,11 +200,13 @@ impl Controller {
         }
     }
 
-    /// Окна приложения до нажатия: снимаются один раз, запасной клик сравнивает с ними же.
+    /// Что было у приложения до нажатия: снимается один раз, запасной и повторный клик
+    /// сравнивают с тем же.
     fn before(&self, icon: &IconWindow) -> Before {
+        let take = || Before::of(icon.pid, index_of(&icon.key));
         let mut work = self.ivars().press.borrow_mut();
-        let Some(work) = work.as_mut() else { return Before::of(icon.pid) };
-        work.before.get_or_insert_with(|| Before::of(icon.pid)).clone()
+        let Some(work) = work.as_mut() else { return take() };
+        work.before.get_or_insert_with(take).clone()
     }
 
     /// Проявляет иконку нажатия: у `<` списком ограничения или из-за `»`.
@@ -230,7 +258,7 @@ impl Controller {
             let icon = work.icon?;
             log::debug!("копия: {} не нажалась — оставляю у `<`", work.key);
             // Окна, открытые нажатием, считаются меню приложения: их закрытие отпустит его.
-            Kept::new(&icon, work.before.map(|before| before.menus))
+            Kept::new(&icon, work.before)
         });
         *self.ivars().kept.borrow_mut() = kept;
         if after == After::Collapse {
@@ -321,7 +349,7 @@ fn wait_revealed(id: u64, key: &str) -> Option<IconWindow> {
 /// Событие по итогу ожидания: что открылось — меню, всплывающее окно или окно приложения.
 fn opened_event(id: u64, icon: &IconWindow, before: &Before, opened: Option<Opened>, how: &str) -> Event {
     let Some(opened) = opened else {
-        log::debug!("копия: {} не открылась (окна до нажатия {:?})", icon.key, before.menus);
+        log::debug!("копия: {} не открылась ({})", icon.key, seen(icon, before));
         return Event::NotOpened { press: id };
     };
     let opened = match opened {
@@ -333,7 +361,8 @@ fn opened_event(id: u64, icon: &IconWindow, before: &Before, opened: Option<Open
             let index = index_of(&icon.key);
             let popup = crate::windows::popup_menus_of(icon.pid).iter().any(|id| !before.menus.contains(id));
             let menu = popup || agent::app_menu_shown(icon.pid, index);
-            log::debug!("копия: {} открыла {} {how}", icon.key, if menu { "меню" } else { "всплывающее окно" });
+            let what = if menu { "меню" } else { "всплывающее окно" };
+            log::debug!("копия: {} открыла {what} {how} ({})", icon.key, seen(icon, before));
             if menu { Opened::Menu } else { Opened::Popover }
         }
     };
@@ -369,23 +398,35 @@ fn remember_click_app(app: String) {
     }
 }
 
-/// Окна приложения до нажатия: меню и всплывающие окна, обычные окна.
+/// Что было у приложения до нажатия: меню и всплывающие окна, обычные окна, выделение значка.
 #[derive(Clone)]
-struct Before {
+pub(super) struct Before {
     menus: Vec<u32>,
     windows: Vec<u32>,
     /// Приложение на переднем плане.
     front: i32,
+    /// Значок уже был выделен: такое выделение ничего не говорит, у части приложений (Google
+    /// Drive) оно не снимается, когда окно закрыто.
+    selected: bool,
 }
 
 impl Before {
-    fn of(pid: i32) -> Self {
+    /// Снимок приложения `pid` и его иконки номер `index`.
+    pub(super) fn of(pid: i32, index: usize) -> Self {
         Self {
             menus: crate::windows::menu_windows_of(pid),
             windows: crate::windows::app_windows_of(pid),
             front: front_pid(),
+            selected: agent::app_item_state(pid, index).selected,
         }
     }
+}
+
+/// Что видно у приложения иконки против снимка до нажатия: для лога.
+fn seen(icon: &IconWindow, before: &Before) -> String {
+    let state = agent::app_item_state(icon.pid, index_of(&icon.key));
+    let windows: Vec<u32> = crate::windows::menu_windows_of(icon.pid).into_iter().filter(|id| !before.menus.contains(id)).collect();
+    format!("новые окна {windows:?}, меню {}, выделен {}→{}", state.menu, before.selected, state.selected)
 }
 
 /// Процесс приложения на переднем плане.
@@ -399,7 +440,7 @@ fn wait_opened(icon: &IconWindow, before: &Before) -> Option<Opened> {
     let (pid, index) = (icon.pid, index_of(&icon.key));
     let limit = Instant::now() + PRESS_APPEAR_TIMEOUT;
     loop {
-        if menu_open(pid, index, &before.menus) {
+        if menu_open(pid, index, before) {
             return Some(Opened::Menu);
         }
         if crate::windows::app_windows_of(pid).iter().any(|id| !before.windows.contains(id)) {
@@ -422,10 +463,13 @@ pub(super) fn index_of(key: &str) -> usize {
     key.rsplit_once('#').and_then(|(_, index)| index.parse().ok()).unwrap_or(0)
 }
 
-/// Открыто ли что-то у иконки `index` приложения `pid`: её меню по Accessibility или новое
-/// всплывающее окно приложения, которого не было в `before`.
-pub(super) fn menu_open(pid: i32, index: usize, before: &[u32]) -> bool {
-    agent::app_item_open(pid, index) || crate::windows::menu_windows_of(pid).iter().any(|id| !before.contains(id))
+/// Открыто ли что-то у иконки `index` приложения `pid` — только по тому, что видно: меню с
+/// размером, новое окно над обычными или выделение, которого до нажатия не было.
+pub(super) fn menu_open(pid: i32, index: usize, before: &Before) -> bool {
+    let state = agent::app_item_state(pid, index);
+    state.menu
+        || (state.selected && !before.selected)
+        || crate::windows::menu_windows_of(pid).iter().any(|id| !before.menus.contains(id))
 }
 
 /// Ждёт, пока закроются меню иконки и все всплывающие окна приложения, и сообщает, видно ли
@@ -439,7 +483,7 @@ fn watch_closed(id: u64, icon: &IconWindow, before: &Before) {
         if !open(id) {
             return;
         }
-        let now_open = menu_open(pid, index, &before.menus);
+        let now_open = menu_open(pid, index, before);
         if now_open != shown {
             shown = now_open;
             report(Event::MenuSeen { press: id, shown });
@@ -451,42 +495,34 @@ fn watch_closed(id: u64, icon: &IconWindow, before: &Before) {
     report(Event::Closed { press: id });
 }
 
-/// Клик по `<` при открытом меню или всплывающем окне копии: закрывает их клавишей Esc и ждёт
-/// закрытия. Значок, спрятанный с открытым меню, приложение может так и не узнать о закрытии и
-/// больше не открывать меню (Electron). Меню `menu` закрывается от клика по `<` само: ему Esc
-/// только если не закрылось. `escaped` — Esc уже отправил перехват. Ложь — окна не закрылись.
-fn close_before_collapse(icon: &IconWindow, before: &[u32], menu: bool, escaped: bool) -> bool {
+/// Закрывает то, что открыло нажатие, — по клику по `<`, мимо или перехвату. Клик мимо
+/// меню и всплывающие окна закрывает сам: Esc — только если за срок не закрылось, иначе Esc
+/// в приложение без окна даёт звук ошибки. Значок, спрятанный с открытым окном, приложение
+/// может так и не закрыть у себя (Electron). `escaped` — Esc уже отправил перехват.
+/// Ложь — окна не закрылись.
+fn close_opened(icon: &IconWindow, before: &Before, escaped: bool) -> bool {
     let (pid, index) = (icon.pid, index_of(&icon.key));
     if escaped {
-        return wait_escape_close(pid, index, before);
+        return wait_closed(pid, index, before, ESCAPE_CLOSE_TIMEOUT);
     }
-    if !menu_open(pid, index, before) {
-        log::debug!("копия: клик по `<` — окна уже закрыты");
+    if wait_closed(pid, index, before, SELF_CLOSE_TIMEOUT) {
+        log::debug!("копия: окна приложения закрылись сами");
         return true;
     }
-    // Клик по `<` уже закрывает меню само: Esc в приложение без меню даёт звук ошибки.
-    let limit = Instant::now() + SELF_CLOSE_TIMEOUT;
-    while menu && menu_open(pid, index, before) {
-        if Instant::now() > limit {
-            break;
-        }
-        thread::sleep(MENU_POLL);
-    }
-    if menu && !menu_open(pid, index, before) {
-        log::debug!("копия: клик по `<` — окна закрылись сами");
-        return true;
-    }
-    log::debug!("копия: клик по `<` — закрываю окна приложения клавишей Esc");
+    log::debug!("копия: закрываю окна приложения клавишей Esc");
     crate::mouse::escape_to(pid);
-    wait_escape_close(pid, index, before)
+    let closed = wait_closed(pid, index, before, ESCAPE_CLOSE_TIMEOUT);
+    if !closed {
+        log::warn!("копия: окна приложения не закрылись от Esc ({})", seen(icon, before));
+    }
+    closed
 }
 
-/// Ждёт, пока окна приложения закроются от отправленного Esc. Ложь — не закрылись.
-fn wait_escape_close(pid: i32, index: usize, before: &[u32]) -> bool {
-    let limit = Instant::now() + ESCAPE_CLOSE_TIMEOUT;
+/// Ждёт не дольше `limit`, пока у приложения не останется открытого. Ложь — не закрылось.
+fn wait_closed(pid: i32, index: usize, before: &Before, limit: Duration) -> bool {
+    let limit = Instant::now() + limit;
     while menu_open(pid, index, before) {
         if Instant::now() > limit {
-            log::warn!("копия: окна приложения не закрылись от Esc");
             return false;
         }
         thread::sleep(MENU_POLL);

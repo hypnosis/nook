@@ -32,6 +32,7 @@ use crate::status_bar::StatusItems;
 use crate::strings::{self, Lang};
 use crate::tuning::ITEM_MAX_RETRIES;
 
+mod app;
 mod collapse;
 mod panel;
 mod press;
@@ -98,6 +99,8 @@ pub struct ControllerIvars {
     presses: Cell<u64>,
     /// Данные идущего нажатия копии для его шагов.
     press: RefCell<Option<press::Work>>,
+    /// Что открывает каждая кнопка у значков копий.
+    apps: RefCell<app::Apps>,
     /// Поколение строки: растёт при каждом сворачивании и раскрытии.
     epoch: Cell<u64>,
     /// Фоновое чтение строки уже идёт.
@@ -356,6 +359,7 @@ impl Controller {
             behind_at: Cell::new(None),
             presses: Cell::new(0),
             press: RefCell::new(None),
+            apps: RefCell::default(),
             epoch: Cell::new(0),
             reading: Cell::new(false),
             reread: Cell::new(false),

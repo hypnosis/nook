@@ -102,11 +102,24 @@ pub fn press_app_item(pid: i32, index: usize) -> bool {
 /// размер. AXMenu висит под иконкой всегда, у закрытого меню он 0×0. Меню NSMenu не всегда
 /// видно в списке окон приложения.
 pub fn app_item_open(pid: i32, index: usize) -> bool {
-    let Some(item) = app_item(pid, index) else { return false };
+    let state = app_item_state(pid, index);
+    state.selected || state.menu
+}
+
+/// Что значок приложения говорит о себе: выделен ли он и показано ли под ним меню с размером.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ItemState {
+    pub selected: bool,
+    pub menu: bool,
+}
+
+/// Состояние иконки номер `index` приложения `pid`; значка нет — ничего не выделено.
+pub fn app_item_state(pid: i32, index: usize) -> ItemState {
+    let Some(item) = app_item(pid, index) else { return ItemState::default() };
     let selected = attribute(&item, "AXSelected")
         .and_then(|value| value.downcast::<CFBoolean>().ok())
         .is_some_and(|value| value.as_bool());
-    selected || menu_shown(&item)
+    ItemState { selected, menu: menu_shown(&item) }
 }
 
 /// Показано ли у иконки настоящее меню (AXMenu с размером): такое закрывается кликом мимо само.
