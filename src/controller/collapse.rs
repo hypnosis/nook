@@ -73,24 +73,30 @@ impl Controller {
         self.ivars().bar.get().busy()
     }
 
-    /// Единственный вход в машину состояний строки. Общие действия исполняет сам; начало
-    /// нажатия, прохода снимков и оставление у `<` возвращает вызвавшему — у него их данные.
+    /// Единственный вход в машину состояний строки: событие, переход, снимок для фоновых шагов,
+    /// действие.
     pub(super) fn dispatch(&self, event: Event) -> Effect {
         let before = self.ivars().bar.get();
         let (bar, effect) = state::next(before, event);
         log::debug!("строка: {event:?}: {before:?} → {bar:?}, {effect:?}");
         self.ivars().bar.set(bar);
+        self.publish_press(bar);
         match effect {
+            Effect::None | Effect::StartShoot => {}
             Effect::Expand => self.expand(),
             Effect::Collapse => self.collapse(),
-            Effect::StopPress => super::panel::stop_press(),
             Effect::RearmTimer => self.arm_collapse_timer(),
-            Effect::PressQueued => {
-                if let Some((id, button)) = self.ivars().queued_click.take() {
-                    self.clone_clicked(id, button);
-                }
+            Effect::PressQueued(click) => self.clone_clicked(click.id, click.button),
+            Effect::Reveal
+            | Effect::PressAx
+            | Effect::Click { .. }
+            | Effect::Watch
+            | Effect::Close { .. }
+            | Effect::Unreveal
+            | Effect::EndPress(_) => {
+                self.run_press(bar, effect);
+                self.publish_press(self.ivars().bar.get());
             }
-            Effect::None | Effect::StartPress | Effect::StartShoot | Effect::QueueClick | Effect::Keep => {}
         }
         effect
     }

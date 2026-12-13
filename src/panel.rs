@@ -7,9 +7,9 @@ use std::collections::HashMap;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol};
-use objc2::{define_class, msg_send, sel, ClassType, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, msg_send, sel, ClassType, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSBackingStoreType, NSButton, NSColor, NSControl, NSEvent, NSEventMask, NSImage, NSPanel, NSResponder,
+    NSBackingStoreType, NSButton, NSColor, NSControl, NSEvent, NSImage, NSPanel, NSResponder,
     NSStatusWindowLevel, NSView, NSWindow, NSWindowButton, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{NSArray, NSNumber, NSPoint, NSRect, NSSize};
@@ -22,8 +22,8 @@ const ICON_SPACING: f64 = 4.0;
 const PANEL_PADDING: f64 = 8.0;
 
 define_class!(
-    /// Кнопка копии: правое нажатие зовёт то же действие, что левое, — обычная кнопка его не
-    /// передаёт. Какая кнопка нажата, действие узнаёт из текущего события.
+    /// Кнопка копии: левое и правое нажатие в любом месте её прямоугольника сразу зовут одно
+    /// действие. Какая кнопка нажата, действие узнаёт из текущего события.
     #[unsafe(super(NSButton, NSControl, NSView, NSResponder, objc2_foundation::NSObject))]
     #[thread_kind = MainThreadOnly]
     struct CloneButton;
@@ -31,12 +31,35 @@ define_class!(
     unsafe impl NSObjectProtocol for CloneButton {}
 
     impl CloneButton {
+        /// Щелчок в прозрачную дырку картинки тоже достаётся кнопке: без рамки AppKit ловит
+        /// только закрашенное.
+        #[unsafe(method_id(hitTest:))]
+        fn hit_test(&self, point: NSPoint) -> Option<Retained<NSView>> {
+            let frame = self.frame();
+            let inside = point.x >= frame.origin.x
+                && point.y >= frame.origin.y
+                && point.x <= frame.origin.x + frame.size.width
+                && point.y <= frame.origin.y + frame.size.height;
+            (inside && !self.isHidden()).then(|| Retained::into_super(Retained::into_super(Retained::into_super(self.retain()))))
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, _event: &NSEvent) {
+            self.press();
+        }
+
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, _event: &NSEvent) {
-            unsafe { self.sendAction_to(self.action(), self.target().as_deref()) };
+            self.press();
         }
     }
 );
+
+impl CloneButton {
+    fn press(&self) {
+        unsafe { self.sendAction_to(self.action(), self.target().as_deref()) };
+    }
+}
 
 pub struct Panel {
     window: Retained<NSPanel>,
@@ -178,7 +201,6 @@ impl Panel {
             // Маска иконки красится цветом текста, как в строке; без этого AppKit берёт серый.
             view.setContentTintColor(Some(&NSColor::labelColor()));
             view.setRefusesFirstResponder(true);
-            view.sendActionOn(NSEventMask::LeftMouseDown);
             view.setTag(*id as isize);
             let y = ((PANEL_HEIGHT - size.height) / 2.0).max(0.0);
             view.setFrame(NSRect::new(NSPoint::new(x, y), size));

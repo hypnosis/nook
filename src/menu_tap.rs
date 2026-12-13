@@ -6,10 +6,9 @@
 
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock, PoisonError};
 use std::thread;
-use std::time::Instant;
 
 use objc2_core_foundation::{kCFRunLoopCommonModes, CFMachPort, CFRetained, CFRunLoop, CGPoint, CGRect};
 use objc2_core_graphics::{
@@ -18,7 +17,6 @@ use objc2_core_graphics::{
 };
 
 use crate::mouse::{Button, NOOK_EVENT};
-use crate::tuning::{ESCAPE_CLOSE_TIMEOUT, MENU_POLL};
 
 /// Порт перехвата: создаётся один раз и живёт до выхода из Nook.
 struct Tap(CFRetained<CFMachPort>);
@@ -36,54 +34,39 @@ pub struct Zones {
     pub bar: CGRect,
 }
 
+/// Открытое меню копии, которое перехватывает клики мимо: нажатие, приложение и зоны строки.
+#[derive(Clone, Copy)]
+pub struct View {
+    pub press: u64,
+    pub pid: i32,
+    pub zones: Zones,
+}
+
 static TAP: OnceLock<Option<Tap>> = OnceLock::new();
-/// Перехват нужен: у копии открыто меню.
-static ARMED: AtomicBool = AtomicBool::new(false);
-/// Меню копии видно по последнему опросу ожидания.
-static MENU_SHOWN: AtomicBool = AtomicBool::new(false);
+/// Снимок машины состояний: пишет только она, перехват читает.
+static VIEW: Mutex<Option<View>> = Mutex::new(None);
 /// Кнопки, чьё нажатие проглочено и чьё отпускание надо проглотить: 1 — левая, 2 — правая.
 static SWALLOWING: AtomicU8 = AtomicU8::new(0);
-/// Клик мимо за это открытие меню уже перехвачен, и Esc отправлен.
-static FIRED: AtomicBool = AtomicBool::new(false);
-static PID: AtomicI32 = AtomicI32::new(0);
-static ZONES: Mutex<Option<Zones>> = Mutex::new(None);
+/// Нажатие, для которого клик мимо уже перехвачен и Esc отправлен: следующие клики только
+/// глотаются, пока машина не узнала о первом.
+static FIRED: AtomicU64 = AtomicU64::new(0);
 
-/// Перехват включён на время жизни значения.
-pub struct Armed(bool);
+fn view() -> Option<View> {
+    *VIEW.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
-impl Drop for Armed {
-    fn drop(&mut self) {
-        ARMED.store(false, Ordering::SeqCst);
-        MENU_SHOWN.store(false, Ordering::SeqCst);
-        if self.0 && SWALLOWING.load(Ordering::SeqCst) == 0 {
-            set_enabled(false);
-        }
+/// Открытое меню копии, которое сейчас перехватывает клики мимо; `None` — перехват не нужен.
+/// Зовёт только машина состояний. Перехват не создался — клики идут как обычно.
+pub fn set_view(next: Option<View>) {
+    if next.is_some() && tap().is_none() {
+        return;
     }
-}
-
-/// Включает перехват кликов мимо меню приложения `pid`. Перехват не создался — ничего не
-/// делает, клики идут как обычно.
-pub fn arm(pid: i32, zones: Zones) -> Armed {
-    if tap().is_none() {
-        return Armed(false);
+    *VIEW.lock().unwrap_or_else(PoisonError::into_inner) = next;
+    if next.is_some() {
+        set_enabled(true);
+    } else if SWALLOWING.load(Ordering::SeqCst) == 0 {
+        set_enabled(false);
     }
-    PID.store(pid, Ordering::SeqCst);
-    *ZONES.lock().unwrap_or_else(PoisonError::into_inner) = Some(zones);
-    FIRED.store(false, Ordering::SeqCst);
-    MENU_SHOWN.store(true, Ordering::SeqCst);
-    ARMED.store(true, Ordering::SeqCst);
-    set_enabled(true);
-    Armed(true)
-}
-
-/// Видно ли сейчас меню копии: закрытое меню клики не перехватывает.
-pub fn set_menu_shown(shown: bool) {
-    MENU_SHOWN.store(shown, Ordering::SeqCst);
-}
-
-/// Клик мимо за это открытие меню перехвачен, и Esc уже отправлен.
-pub fn fired() -> bool {
-    FIRED.load(Ordering::SeqCst)
 }
 
 fn set_enabled(enabled: bool) {
@@ -153,14 +136,12 @@ fn contains(rect: &CGRect, point: CGPoint) -> bool {
         && point.y < rect.origin.y + rect.size.height
 }
 
-/// Нажатие, которое закрыло бы меню копии: меню видно, не ⌘ (с ⌘ значки перетаскивают), не
-/// событие самого Nook и не внутри окон меню приложения.
-fn closes_menu(event: &CGEvent, point: CGPoint) -> bool {
-    ARMED.load(Ordering::SeqCst)
-        && MENU_SHOWN.load(Ordering::SeqCst)
-        && CGEvent::flags(Some(event)).0 & CGEventFlags::MaskCommand.0 == 0
+/// Нажатие, которое закрыло бы меню копии `view`: не ⌘ (с ⌘ значки перетаскивают), не событие
+/// самого Nook и не внутри окон меню приложения.
+fn closes_menu(event: &CGEvent, point: CGPoint, view: &View) -> bool {
+    CGEvent::flags(Some(event)).0 & CGEventFlags::MaskCommand.0 == 0
         && CGEvent::integer_value_field(Some(event), CGEventField::EventSourceUserData) != NOOK_EVENT
-        && !objc2::rc::autoreleasepool(|_| crate::windows::menu_window_contains(PID.load(Ordering::SeqCst), point.x, point.y))
+        && !objc2::rc::autoreleasepool(|_| crate::windows::menu_window_contains(view.pid, point.x, point.y))
 }
 
 unsafe extern "C-unwind" fn on_event(
@@ -171,7 +152,7 @@ unsafe extern "C-unwind" fn on_event(
 ) -> *mut CGEvent {
     let pass = event.as_ptr();
     if kind == CGEventType::TapDisabledByTimeout || kind == CGEventType::TapDisabledByUserInput {
-        if ARMED.load(Ordering::SeqCst) {
+        if view().is_some() {
             set_enabled(true);
         }
         return pass;
@@ -185,7 +166,7 @@ unsafe extern "C-unwind" fn on_event(
         if SWALLOWING.fetch_and(!bit, Ordering::SeqCst) & bit == 0 {
             return pass;
         }
-        if !ARMED.load(Ordering::SeqCst) && SWALLOWING.load(Ordering::SeqCst) == 0 {
+        if view().is_none() && SWALLOWING.load(Ordering::SeqCst) == 0 {
             set_enabled(false);
         }
         return ptr::null_mut();
@@ -193,36 +174,19 @@ unsafe extern "C-unwind" fn on_event(
     // SAFETY: macOS передаёт живое событие на время вызова.
     let event = unsafe { event.as_ref() };
     let point = CGEvent::location(Some(event));
-    if !closes_menu(event, point) {
-        return pass;
-    }
+    let Some(view) = view().filter(|view| closes_menu(event, point, view)) else { return pass };
     SWALLOWING.fetch_or(bit, Ordering::SeqCst);
     // Пока меню закрывается, следующие клики мимо только глотаются.
-    if FIRED.swap(true, Ordering::SeqCst) {
+    if FIRED.swap(view.press, Ordering::SeqCst) == view.press {
         return ptr::null_mut();
     }
-    crate::mouse::escape_to(PID.load(Ordering::SeqCst));
-    let Some(zones) = *ZONES.lock().unwrap_or_else(PoisonError::into_inner) else { return ptr::null_mut() };
-    if contains(&zones.anchor, point) && button == Button::Left {
-        crate::controller::on_main(|controller| controller.anchor_tapped());
-    } else if contains(&zones.bar, point) && !contains(&zones.own, point) {
-        // Клик по другому значку строки при открытом меню у macOS переключает меню: повторяем
-        // его, когда меню копии закроется.
-        let _ = thread::Builder::new().name("nook-menu-replay".into()).spawn(move || replay(point, button));
-    }
+    crate::mouse::escape_to(view.pid);
+    let (zones, press) = (view.zones, view.press);
+    let anchor = contains(&zones.anchor, point) && button == Button::Left;
+    // Клик по другому значку строки при открытом меню у macOS переключает меню: он повторится,
+    // когда меню копии закроется.
+    let elsewhere = !anchor && contains(&zones.bar, point) && !contains(&zones.own, point);
+    let replay = elsewhere.then_some((point, button));
+    crate::controller::on_main(move |controller| controller.menu_tapped(press, anchor, replay));
     ptr::null_mut()
-}
-
-/// Повторяет клик по строке, когда меню копии закрылось. Не закрылось — клик не повторяется.
-fn replay(point: CGPoint, button: Button) {
-    let limit = Instant::now() + ESCAPE_CLOSE_TIMEOUT;
-    while MENU_SHOWN.load(Ordering::SeqCst) {
-        if Instant::now() > limit {
-            log::warn!("копия: меню не закрылось от Esc — клик по строке не повторяю");
-            return;
-        }
-        thread::sleep(MENU_POLL);
-    }
-    log::debug!("копия: клик по строке при открытом меню — повторяю его после закрытия");
-    crate::mouse::click_at(point, button);
 }

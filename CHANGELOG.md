@@ -9,11 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 - The cursor no longer visibly jumps when Nook clicks an icon for a panel copy.
+- Clicking another menu bar icon while a copy's menu is open opens that icon's menu and keeps the menu bar expanded.
 
 ### Fixed
 - A click on a panel copy opens the app once, without a second click.
 - A right click on a copy works even if the button is held a little longer.
 - Closing a copy's popover with a click on `<` is faster.
+- A click anywhere on a panel copy works, including the transparent parts of its icon.
+- Clicks on copies no longer race with a click on `<` or with each other.
 
 ## [0.5.1] - 2026-12-12
 
