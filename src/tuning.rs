@@ -43,6 +43,8 @@ pub const PLACEMENT_MAX_ATTEMPTS: u32 = 30;
 pub const AX_TIMEOUT: f32 = 0.1;
 /// Насколько ячейка MenuBarAgent может разойтись с окном своего элемента, чтобы считаться им, pt.
 pub const OWN_SLOT_TOLERANCE: f64 = 4.0;
+/// Насколько ячейка MenuBarAgent может разойтись с местом, которое значок приложения сообщает сам, pt.
+pub const APP_SLOT_TOLERANCE: f64 = 2.0;
 
 /// Сколько ждать снимка участка экрана.
 pub const SHOT_TIMEOUT: Duration = Duration::from_secs(2);

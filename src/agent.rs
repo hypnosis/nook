@@ -2,6 +2,7 @@
 //! своих окон. Место каждой нарисованной иконки — ячейка в его окнах Accessibility; свои
 //! элементы Nook знает сам. Иконки за системной `»` и спрятанные не нарисованы.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
@@ -10,7 +11,7 @@ use objc2_application_services::{AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize};
 use objc2_foundation::NSString;
 
-use crate::tuning::{AX_TIMEOUT, OWN_SLOT_TOLERANCE};
+use crate::tuning::{APP_SLOT_TOLERANCE, AX_TIMEOUT, OWN_SLOT_TOLERANCE};
 
 const AGENT_BUNDLE: &str = "com.apple.MenuBarAgent";
 /// Системная `»`: за ней иконки, которым не хватило места.
@@ -152,17 +153,13 @@ fn menu_shown(item: &AXUIElement) -> bool {
 /// Сколько значков приложение `pid` сообщает о себе в своём AXExtrasMenuBar — даже спрятанное.
 /// `None` — приложение о значках молчит (Google Drive) или не ответило.
 pub fn reported_items(pid: i32) -> Option<usize> {
-    let app = unsafe { AXUIElement::new_application(pid) };
-    unsafe { app.set_messaging_timeout(AX_TIMEOUT) };
-    let bar = attribute(&app, "AXExtrasMenuBar")?.downcast::<AXUIElement>().ok()?;
+    let bar = extras_bar(pid)?;
     Some(children(&bar, "AXChildren").len())
 }
 
 /// Иконка номер `index` (слева направо) приложения `pid` в его AXExtrasMenuBar.
 fn app_item(pid: i32, index: usize) -> Option<CFRetained<AXUIElement>> {
-    let app = unsafe { AXUIElement::new_application(pid) };
-    unsafe { app.set_messaging_timeout(AX_TIMEOUT) };
-    let bar = attribute(&app, "AXExtrasMenuBar")?.downcast::<AXUIElement>().ok()?;
+    let bar = extras_bar(pid)?;
     let mut items: Vec<(f64, CFRetained<AXUIElement>)> =
         children(&bar, "AXChildren").into_iter().map(|item| (rect(&item).map_or(0.0, |rect| rect.origin.x), item)).collect();
     items.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -192,8 +189,7 @@ fn overflow_item(agent: &AXUIElement) -> Option<CFRetained<AXUIElement>> {
     })
 }
 
-/// Ячейки всех окон MenuBarAgent у верхнего края и правый край системной `»`, если она есть.
-/// Окон несколько, по одному на пространство; одинаковые ячейки берутся один раз.
+/// Ячейки окна MenuBarAgent, нарисованного сейчас, и правый край системной `»`, если она есть.
 fn cells() -> (Vec<Cell>, Option<f64>) {
     let Some(agent) = NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(AGENT_BUNDLE)).firstObject() else {
         log::warn!("MenuBarAgent не найден");
@@ -202,24 +198,61 @@ fn cells() -> (Vec<Cell>, Option<f64>) {
     let app = unsafe { AXUIElement::new_application(agent.processIdentifier()) };
     unsafe { app.set_messaging_timeout(AX_TIMEOUT) };
     let agent_pid = agent.processIdentifier();
+    let windows: Vec<Vec<Cell>> = children(&app, "AXWindows").iter().map(|window| window_cells(window, agent_pid)).collect();
+    (live_window(windows, agent_pid, extras_x), overflow_right(&app))
+}
+
+/// Ячейки одного окна MenuBarAgent слева направо по документу; одинаковые берутся один раз.
+fn window_cells(window: &AXUIElement, agent_pid: i32) -> Vec<Cell> {
     let mut cells: Vec<Cell> = Vec::new();
-    for window in children(&app, "AXWindows") {
-        for slot in children(&window, "AXChildren") {
-            let Some(slot_rect) = rect(&slot) else { continue };
-            let (x, width) = (slot_rect.origin.x, slot_rect.size.width);
-            let Some(owner) = children(&slot, "AXChildren").into_iter().next() else { continue };
-            let mut pid = 0;
-            if unsafe { owner.pid(NonNull::from(&mut pid)) }.0 != 0 || width <= 0.0 || x < 0.0 {
-                continue;
-            }
-            if cells.iter().any(|cell| cell.pid == pid && cell.x == x) {
-                continue;
-            }
-            let identifier = (pid == agent_pid).then(|| system_identifier(&owner)).flatten();
-            cells.push(Cell { x, width, pid, identifier });
+    for slot in children(window, "AXChildren") {
+        let Some(slot_rect) = rect(&slot) else { continue };
+        let (x, width) = (slot_rect.origin.x, slot_rect.size.width);
+        let Some(owner) = children(&slot, "AXChildren").into_iter().next() else { continue };
+        let mut pid = 0;
+        if unsafe { owner.pid(NonNull::from(&mut pid)) }.0 != 0 || width <= 0.0 || x < 0.0 {
+            continue;
         }
+        if cells.iter().any(|cell| cell.pid == pid && cell.x == x) {
+            continue;
+        }
+        let identifier = (pid == agent_pid).then(|| system_identifier(&owner)).flatten();
+        cells.push(Cell { x, width, pid, identifier });
     }
-    (cells, overflow_right(&app))
+    cells
+}
+
+/// Окно, которое сейчас нарисовано. Окон у MenuBarAgent несколько, и остальные отстают от строки:
+/// значки в них стоят на старых местах. Нарисованное — то, чьи ячейки больше всех совпадают с
+/// местами, которые значки приложений сообщают сами (`reported`); системные значки не в счёт.
+fn live_window(windows: Vec<Vec<Cell>>, agent_pid: i32, reported: impl Fn(i32) -> Vec<f64>) -> Vec<Cell> {
+    let mut known: HashMap<i32, Vec<f64>> = HashMap::new();
+    let mut score = |cells: &[Cell]| {
+        cells
+            .iter()
+            .filter(|cell| cell.pid != agent_pid)
+            .filter(|cell| {
+                let places = known.entry(cell.pid).or_insert_with(|| reported(cell.pid));
+                places.iter().any(|x| (x - cell.x).abs() <= APP_SLOT_TOLERANCE)
+            })
+            .count()
+    };
+    let scores: Vec<usize> = windows.iter().map(|cells| score(cells)).collect();
+    let best = scores.iter().enumerate().max_by_key(|(index, score)| (**score, std::cmp::Reverse(*index))).map(|(index, _)| index);
+    best.and_then(|index| windows.into_iter().nth(index)).unwrap_or_default()
+}
+
+/// Левые края значков, которые приложение `pid` сообщает о себе в своём AXExtrasMenuBar.
+fn extras_x(pid: i32) -> Vec<f64> {
+    let Some(bar) = extras_bar(pid) else { return Vec::new() };
+    children(&bar, "AXChildren").iter().filter_map(|item| rect(item)).map(|rect| rect.origin.x).collect()
+}
+
+/// AXExtrasMenuBar приложения `pid`: его значки строки меню, как он их видит сам.
+fn extras_bar(pid: i32) -> Option<CFRetained<AXUIElement>> {
+    let app = unsafe { AXUIElement::new_application(pid) };
+    unsafe { app.set_messaging_timeout(AX_TIMEOUT) };
+    attribute(&app, "AXExtrasMenuBar")?.downcast::<AXUIElement>().ok()
 }
 
 /// Правый край системной `»` в строке MenuBarAgent: её нет, когда все иконки влезли.
@@ -276,4 +309,43 @@ pub(crate) fn rect(item: &AXUIElement) -> Option<CGRect> {
             && size.value(AXValueType::CGSize, NonNull::from(&mut extent).cast::<c_void>())
     };
     ok.then_some(CGRect::new(point, extent))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AGENT: i32 = 1;
+
+    fn cell(pid: i32, x: f64) -> Cell {
+        Cell { x, width: 30.0, pid, identifier: None }
+    }
+
+    fn xs(cells: &[Cell]) -> Vec<f64> {
+        cells.iter().map(|cell| cell.x).collect()
+    }
+
+    #[test]
+    fn live_window_is_the_one_matching_apps() {
+        let stale = vec![cell(AGENT, 1264.5), cell(10, 966.5), cell(20, 998.5)];
+        let live = vec![cell(AGENT, 1264.5), cell(10, 998.5), cell(20, 1030.5)];
+        let reported = |pid: i32| match pid {
+            10 => vec![997.0],
+            20 => vec![1029.0],
+            _ => Vec::new(),
+        };
+        assert_eq!(xs(&live_window(vec![stale, live], AGENT, reported)), vec![1264.5, 998.5, 1030.5]);
+    }
+
+    #[test]
+    fn equal_windows_give_the_first() {
+        let first = vec![cell(10, 100.0)];
+        let second = vec![cell(10, 200.0)];
+        assert_eq!(xs(&live_window(vec![first, second], AGENT, |_| Vec::new())), vec![100.0]);
+    }
+
+    #[test]
+    fn no_windows_give_no_cells() {
+        assert!(live_window(Vec::new(), AGENT, |_| Vec::new()).is_empty());
+    }
 }
